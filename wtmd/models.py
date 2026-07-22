@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from math import hypot
+from typing import Any
+
+
+@dataclass(slots=True)
+class MapRoi:
+    x_ratio: float = 0.8074
+    y_ratio: float = 0.6919
+    width_ratio: float = 0.1871
+    height_ratio: float = 0.3000
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "MapRoi":
+        values = data or {}
+        defaults = cls()
+        return cls(
+            x_ratio=float(values.get("x_ratio", defaults.x_ratio)),
+            y_ratio=float(values.get("y_ratio", defaults.y_ratio)),
+            width_ratio=float(values.get("width_ratio", defaults.width_ratio)),
+            height_ratio=float(values.get("height_ratio", defaults.height_ratio)),
+        )
+
+
+@dataclass(slots=True)
+class AppConfig:
+    screen_index: int = 0
+    map_roi: MapRoi | None = None
+    hotkey: str = "<ctrl>+v"
+    overlay_x_ratio: float = 0.5
+    overlay_y_ratio: float = 0.43
+    overlay_scale: float = 1.0
+    overlay_duration_ms: int = 2500
+    manual_scale_m: float = 250.0
+    manual_grid_px: float = 68.5
+    force_manual_scale: bool = False
+    force_manual_grid: bool = False
+    debug_enabled: bool = False
+    restrict_to_game: bool = True
+
+    def __post_init__(self) -> None:
+        if self.map_roi is None:
+            self.map_roi = MapRoi()
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "AppConfig":
+        values = data or {}
+        return cls(
+            screen_index=int(values.get("screen_index", 0)),
+            map_roi=MapRoi.from_dict(values.get("map_roi")),
+            hotkey=str(values.get("hotkey", "<ctrl>+v")),
+            overlay_x_ratio=float(values.get("overlay_x_ratio", 0.5)),
+            overlay_y_ratio=float(values.get("overlay_y_ratio", 0.43)),
+            overlay_scale=float(values.get("overlay_scale", 1.0)),
+            overlay_duration_ms=int(values.get("overlay_duration_ms", 2500)),
+            manual_scale_m=float(values.get("manual_scale_m", 250.0)),
+            manual_grid_px=float(values.get("manual_grid_px", 68.5)),
+            force_manual_scale=bool(values.get("force_manual_scale", False)),
+            force_manual_grid=bool(values.get("force_manual_grid", False)),
+            debug_enabled=bool(values.get("debug_enabled", False)),
+            restrict_to_game=bool(values.get("restrict_to_game", True)),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class MarkerCandidate:
+    x: float
+    y: float
+    width: int
+    height: int
+    area: float
+    score: float
+
+
+@dataclass(frozen=True, slots=True)
+class DistanceResult:
+    distance_m: float
+    source: str
+    player_xy: tuple[float, float]
+    marker_xy: tuple[float, float]
+
+
+def distance_from_normalized(
+    player_xy: tuple[float, float],
+    marker_xy: tuple[float, float],
+    map_width_m: float,
+    map_height_m: float,
+) -> float:
+    dx = (marker_xy[0] - player_xy[0]) * map_width_m
+    dy = (marker_xy[1] - player_xy[1]) * map_height_m
+    return hypot(dx, dy)
+
+
+def distance_from_pixels(
+    player_xy: tuple[float, float],
+    marker_xy: tuple[float, float],
+    meters_per_pixel: float,
+) -> float:
+    return hypot(marker_xy[0] - player_xy[0], marker_xy[1] - player_xy[1]) * meters_per_pixel
+
+
+def format_distance(distance_m: float) -> str:
+    if distance_m < 1000:
+        rounded = int(round(distance_m / 10.0) * 10)
+        return f"标记距离 {rounded} m"
+    return f"标记距离 {distance_m / 1000.0:.2f} km"

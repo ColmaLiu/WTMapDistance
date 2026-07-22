@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+*$py.class
+
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+.venv/
+venv/
+
+.idea/
+.vscode/
+
+build/
+dist/
+*.spec.bak
+debug/
+*.log
+
+# Local visual regression tests and screenshots may contain player information.
+tests_local/
