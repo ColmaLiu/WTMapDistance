@@ -19,14 +19,13 @@ from .detection import (
     YELLOW_HSV_LOWER,
     YELLOW_HSV_UPPER,
     annotate_detection,
-    detect_grid_spacing,
     detect_marker_candidates,
     detect_player_arrow,
-    select_new_marker,
     yellow_mask,
 )
 from .hotkey import HotkeyListener, hotkey_to_qt_sequence, validate_hotkey
 from .main_window import GridCalibrationDialog, MainWindow
+from .measurement import LIVE_POST_DELAYS_MS, inspect_scale, select_marker_frame
 from .models import (
     AppConfig,
     DistanceResult,
@@ -34,9 +33,10 @@ from .models import (
     distance_from_pixels,
     format_distance,
 )
-from .ocr import detect_scale_bar_length, isolate_scale_text, read_scale_meters
+from .ocr import isolate_scale_text
 from .overlay import DistanceOverlay, OverlayEditor
 from .platform_win import foreground_process, is_war_thunder_foreground
+from .recorder_win import GameScreen, Unavailable, WindowAPI
 
 
 class ApplicationController(QObject):
@@ -55,6 +55,10 @@ class ApplicationController(QObject):
 
         self._baseline: np.ndarray | None = None
         self._baseline_captured_at: float | None = None
+        self._baseline_region = None
+        self._event_config: AppConfig | None = None
+        self._generation = 0
+        self._window_api: WindowAPI | None = None
         self._busy = False
         self._post_frames: list[tuple[int, float, np.ndarray]] = []
         self._monitoring = True
@@ -82,6 +86,7 @@ class ApplicationController(QObject):
         self._log(f"已启动。监听 {hotkey_display}，按键会原样传递给游戏。")
 
     def shutdown(self) -> None:
+        self._cancel_capture("程序退出")
         self.baseline_timer.stop()
         self.hotkey.stop()
         self.overlay.close()
@@ -95,9 +100,13 @@ class ApplicationController(QObject):
         else:
             self.hotkey.stop()
             self.baseline_timer.stop()
+            self._cancel_capture("监听已停止")
         self._log("监听已开启" if active else "监听已停止")
 
     def save_config(self, config: AppConfig) -> None:
+        if not config.map_roi.is_valid():
+            self._log("小地图区域必须有面积且完整位于所选显示器内，设置未保存")
+            return
         if not validate_hotkey(config.hotkey):
             self._log(f"小队标记键无效: {config.hotkey}")
             return
@@ -115,7 +124,7 @@ class ApplicationController(QObject):
             hotkey_display = hotkey_to_qt_sequence(config.hotkey)
             self.window.set_hotkey_display(hotkey_display)
             self._log(f"小队标记键已改为 {hotkey_display}")
-        self._baseline = None
+        self._cancel_capture("设置已更新")
         self._log("设置已保存")
 
     def save_overlay_placement(self, x_ratio: float, y_ratio: float, scale: float) -> None:
@@ -127,20 +136,45 @@ class ApplicationController(QObject):
             f"提示位置已保存: ({x_ratio:.3f}, {y_ratio:.3f})，缩放 {scale:.2f}x"
         )
 
-    def _capture(self) -> np.ndarray | None:
-        live = self.window.current_config()
+    def _capture(self, live: AppConfig | None = None) -> np.ndarray | None:
+        # Explicit preview/calibration is user-initiated, often while this
+        # window is focused. Automatic game-only capture uses the game's HWND.
+        if live is not None and live.restrict_to_game:
+            if self._window_api is None:
+                self._window_api = WindowAPI()
+            game = GameScreen(live, self._window_api)
+            try:
+                return game.grab(game.target()).rgb
+            except Unavailable:
+                return None
+        live = live or self.window.current_config()
         return capture_map_roi(live.screen_index, live.map_roi)
+
+    def _cancel_capture(self, reason: str) -> None:
+        if self._busy:
+            self.window.set_detection_status(reason)
+        self._generation += 1
+        self._baseline = self._baseline_captured_at = self._baseline_region = None
+        self._post_frames.clear()
+        self._busy = False
+        self._event_config = None
+        self._debug_finalize("cancelled", reason)
+        self._debug_session = None
 
     def _update_baseline(self) -> None:
         if self._busy or not self._monitoring:
             return
         live = self.window.current_config()
         if live.restrict_to_game and not is_war_thunder_foreground():
+            self._baseline = self._baseline_captured_at = self._baseline_region = None
             return
-        frame = self._capture()
-        if frame is not None:
+        frame = self._capture(live)
+        if frame is not None and (not live.restrict_to_game or is_war_thunder_foreground()):
             self._baseline = frame
             self._baseline_captured_at = monotonic()
+            self._baseline_region = (live.screen_index, live.map_roi, live.restrict_to_game)
+        else:
+            self._baseline = self._baseline_captured_at = self._baseline_region = None
 
     def _on_hotkey(self) -> None:
         trigger_monotonic = monotonic()
@@ -155,26 +189,36 @@ class ApplicationController(QObject):
         self._debug_session = (
             self._start_debug_session(live, trigger_monotonic) if live.debug_enabled else None
         )
-        if self._baseline is None:
-            self._baseline = self._capture()
-            self._baseline_captured_at = monotonic() if self._baseline is not None else None
-            self._debug_event("baseline_captured_on_demand")
-        if self._baseline is None:
-            self._fail("无法截取小地图", stage="baseline_capture")
+        if (self._baseline is None or self._baseline_captured_at is None
+                or trigger_monotonic - self._baseline_captured_at > 0.6
+                or self._baseline_region != (live.screen_index, live.map_roi, live.restrict_to_game)):
+            self._fail("缺少按键前的小地图，请稍后再标记", stage="baseline_capture")
             self._debug_session = None
             return
         self._debug_baseline_age_ms = None
         if self._baseline_captured_at is not None:
             self._debug_baseline_age_ms = round((monotonic() - self._baseline_captured_at) * 1000, 2)
         self._busy = True
+        self._event_config = live
+        self._generation += 1
+        generation = self._generation
         self._post_frames.clear()
         self.window.set_detection_status("等待黄标出现")
-        for delay in (120, 220, 350):
-            QTimer.singleShot(delay, lambda delay_ms=delay: self._capture_post_frame(delay_ms))
-        QTimer.singleShot(430, self._finish_hotkey_capture)
+        for delay in LIVE_POST_DELAYS_MS:
+            QTimer.singleShot(delay, lambda delay_ms=delay: self._capture_post_frame(delay_ms, generation))
+        QTimer.singleShot(430, lambda: self._finish_hotkey_capture(generation))
 
-    def _capture_post_frame(self, requested_delay_ms: int) -> None:
-        frame = self._capture()
+    def _capture_post_frame(self, requested_delay_ms: int, generation: int) -> None:
+        live = self._event_config
+        if generation != self._generation or live is None:
+            return
+        if live.restrict_to_game and not is_war_thunder_foreground():
+            self._cancel_capture("游戏已切到后台")
+            return
+        frame = self._capture(live)
+        if live.restrict_to_game and not is_war_thunder_foreground():
+            self._cancel_capture("截图期间游戏切到后台")
+            return
         captured_at = monotonic()
         if frame is not None:
             self._post_frames.append((requested_delay_ms, captured_at, frame))
@@ -184,39 +228,42 @@ class ApplicationController(QObject):
                 requested_delay_ms=requested_delay_ms,
             )
 
-    def _finish_hotkey_capture(self) -> None:
+    def _finish_hotkey_capture(self, generation: int) -> None:
+        if generation != self._generation or self._event_config is None:
+            return
+        if self._event_config.restrict_to_game and not is_war_thunder_foreground():
+            self._cancel_capture("游戏已切到后台")
+            return
         try:
             self._persist_debug_frames()
             if not self._post_frames or self._baseline is None:
                 self._fail("黄标出现后截图失败", stage="post_capture")
                 return
-            before_candidates = detect_marker_candidates(self._baseline)
-            choices: list[tuple[MarkerCandidate, np.ndarray, int, list[MarkerCandidate]]] = []
-            for delay_ms, _, frame in self._post_frames:
-                after_candidates = detect_marker_candidates(frame)
-                candidate = select_new_marker(before_candidates, after_candidates)
-                if self._debug_session:
+            post = {str(delay): frame for delay, _, frame in self._post_frames}
+            before_candidates, observations, best = select_marker_frame(self._baseline, post.items())
+            if self._debug_session:
+                for observation in observations:
+                    after_candidates = observation.candidates
+                    candidate = observation.selected
                     comparisons = self._candidate_comparisons(before_candidates, after_candidates)
                     self._debug_event(
                         "candidate_comparison",
-                        requested_delay_ms=delay_ms,
+                        requested_delay_ms=int(observation.key),
                         before_candidates=[asdict(item) for item in before_candidates],
                         after_candidates=[asdict(item) for item in after_candidates],
                         comparisons=comparisons,
                         selected=asdict(candidate) if candidate else None,
                     )
-                if candidate:
-                    choices.append((candidate, frame, delay_ms, after_candidates))
-            if not choices:
+            if best is None or best.selected is None:
                 self._fail("未找到新增或移动的黄色感叹号", stage="candidate_selection")
                 return
-            marker, frame, delay_ms, after_candidates = max(choices, key=lambda item: item[0].score)
+            marker, frame, delay_ms, after_candidates = best.selected, post[best.key], int(best.key), best.candidates
             if self._debug_session:
                 self._debug_event(
                     "marker_selected",
                     requested_delay_ms=delay_ms,
                     marker=asdict(marker),
-                    choice_count=len(choices),
+                    choice_count=sum(item.selected is not None for item in observations),
                 )
             result = self._calculate(frame, marker)
             if result is None:
@@ -250,14 +297,12 @@ class ApplicationController(QObject):
                 self._baseline_captured_at = self._post_frames[-1][1]
             self._post_frames.clear()
             self._busy = False
+            self._event_config = None
             self._debug_session = None
             self._debug_baseline_age_ms = None
 
     def _calculate(self, frame: np.ndarray, marker: MarkerCandidate) -> DistanceResult | None:
-        visual_player = detect_player_arrow(
-            self._baseline if self._baseline is not None else frame,
-            marker,
-        )
+        visual_player = detect_player_arrow(frame, marker)
         if visual_player is None:
             self._debug_event(
                 "player_resolution_failed",
@@ -281,7 +326,7 @@ class ApplicationController(QObject):
         meters_per_pixel, source = self._resolve_pixel_scale(frame)
         if meters_per_pixel is None:
             self._fail(
-                "无法确定地图比例尺，请手动填写比例尺和网格间距",
+                "无法确定地图比例尺，请校准并启用网格测距",
                 stage="scale_resolution",
             )
             return None
@@ -299,69 +344,14 @@ class ApplicationController(QObject):
         return DistanceResult(distance, f"{player_source} + {source}", player_px, (marker.x, marker.y))
 
     def _resolve_pixel_scale(self, frame: np.ndarray) -> tuple[float | None, str]:
-        live = self.window.current_config()
-        grid_px = None if live.force_manual_grid else detect_grid_spacing(frame)
-        scale_bar_px = None if live.force_manual_grid else detect_scale_bar_length(frame)
-        if live.force_manual_scale:
-            scale_m, ocr_text = None, "强制使用手动比例尺"
-        else:
-            scale_m, ocr_text = read_scale_meters(frame)
+        live = self._event_config or self.window.current_config()
+        reading = inspect_scale(frame, live)
         if self._debug_session:
-            if not live.force_manual_scale:
+            if not (live.force_manual_scale or live.force_manual_grid):
                 self._debug_save_image("ocr-input", isolate_scale_text(frame))
-            self._debug_event(
-                "scale_measurements",
-                ocr_text=ocr_text,
-                ocr_scale_m=scale_m,
-                scale_bar_px=scale_bar_px,
-                grid_px=grid_px,
-                manual_scale_m=live.manual_scale_m,
-                manual_grid_px=live.manual_grid_px,
-                force_manual_scale=live.force_manual_scale,
-                force_manual_grid=live.force_manual_grid,
-            )
-
-        if live.force_manual_scale or live.force_manual_grid:
-            if live.force_manual_scale:
-                selected_scale_m = live.manual_scale_m
-                scale_source = "强制手动比例尺"
-            elif scale_m:
-                selected_scale_m = scale_m
-                scale_source = f"OCR {ocr_text!r}"
-            else:
-                selected_scale_m = live.manual_scale_m
-                scale_source = "回退手动比例尺"
-
-            if live.force_manual_grid:
-                selected_grid_px = live.manual_grid_px
-                grid_source = "强制手动网格"
-            elif scale_bar_px:
-                selected_grid_px = scale_bar_px
-                grid_source = "比例尺横线"
-            elif grid_px:
-                selected_grid_px = grid_px
-                grid_source = "画面网格"
-            else:
-                selected_grid_px = live.manual_grid_px
-                grid_source = "回退手动网格"
-
-            self.window.scale_status.setText(
-                f"{scale_source}: {selected_scale_m:g} m / {grid_source}: {selected_grid_px:g} px"
-            )
-            return selected_scale_m / selected_grid_px, f"{scale_source} + {grid_source}"
-
-        if scale_m and scale_bar_px:
-            self.window.scale_status.setText(f"自动 OCR: {scale_m:g} m / {scale_bar_px:g} px")
-            return scale_m / scale_bar_px, f"OCR {ocr_text!r} + 比例尺横线"
-        if scale_m and grid_px:
-            self.window.scale_status.setText(f"自动 OCR: {scale_m:g} m / 网格 {grid_px:g} px")
-            return scale_m / grid_px, f"OCR {ocr_text!r} + 画面网格"
-        if live.manual_scale_m > 0 and live.manual_grid_px > 0:
-            self.window.scale_status.setText(
-                f"手动: {live.manual_scale_m:g} m / {live.manual_grid_px:g} px"
-            )
-            return live.manual_scale_m / live.manual_grid_px, "手动比例尺"
-        return None, ""
+            self._debug_event("scale_measurements", **asdict(reading))
+        self.window.scale_status.setText(reading.source or "未能确定地图尺度")
+        return reading.meters_per_pixel, reading.source
 
     def _show_result(self, result: DistanceResult) -> None:
         if self.overlay_editor.editing:
@@ -499,7 +489,7 @@ class ApplicationController(QObject):
                         "yellow_hsv_upper": YELLOW_HSV_UPPER,
                         "marker_match_radius_px": MARKER_MATCH_RADIUS_PX,
                         "minimum_marker_score": MIN_MARKER_SCORE,
-                        "capture_delays_ms": [120, 220, 350],
+                        "capture_delays_ms": list(LIVE_POST_DELAYS_MS),
                         "finish_delay_ms": 430,
                     },
                 },

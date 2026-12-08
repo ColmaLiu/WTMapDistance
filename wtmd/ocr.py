@@ -84,12 +84,13 @@ def read_scale_meters(rgb: np.ndarray) -> tuple[float | None, str]:
             text = pytesseract.image_to_string(
                 isolate_scale_text(rgb, right_ratio),
                 config="--psm 7 -c tessedit_char_whitelist=0123456789.mMkK",
+                timeout=2,
             ).strip()
             texts.append(text)
             value = parse_scale_text(text)
             if value is not None:
                 return value, text
-    except TesseractError as exc:
+    except (TesseractError, RuntimeError, OSError) as exc:
         return None, f"Tesseract 运行失败: {exc}"
     return None, " / ".join(filter(None, texts))
 

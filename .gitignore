@@ -18,6 +18,7 @@ build/
 dist/
 *.spec.bak
 debug/
+recordings/
 *.log
 
 # Local visual regression tests and screenshots may contain player information.

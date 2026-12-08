@@ -1,0 +1,169 @@
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+from PIL import Image
+
+from scripts.replay_debug import analyze_session
+from wtmd.models import AppConfig
+from wtmd.recorder_core import Event, Sample, save_event
+from wtmd.replay import analyze_event, analyze_path, main, match_live_frames
+
+
+def _record(run: Path, number=1, marker=True):
+    """Actual recorder encoder, deterministic synthetic game HUD, no desktop."""
+    before = np.full((480, 479, 3), 100, np.uint8)
+    after = before.copy()
+    yellow = (255, 220, 0)
+    # Player moves between frames; regression for stale baseline coordinates.
+    cv2.fillPoly(before, [np.array([(50, 50), (65, 56), (50, 64)])], yellow)
+    cv2.fillPoly(after, [np.array([(100, 100), (115, 106), (100, 114)])], yellow)
+    if marker:
+        cv2.circle(after, (240, 210), 13, yellow, -1)
+    config = AppConfig(manual_scale_m=100, manual_grid_px=50, force_manual_scale=True, force_manual_grid=True)
+    event = Event(number, 10, "2000-01-01T00:00:00Z", {"config": config.to_dict()},
+                  [Sample(9.8, 9.81, before), Sample(9.9, 9.91, before)],
+                  [Sample(t, t + .01, after) for t in (10.11, 10.21, 10.34, 10.58)])
+    return save_event(run, event)
+
+
+def _write(folder, name, data):
+    (folder / name).write_text(json.dumps(data), encoding="utf-8")
+
+
+def _trace(folder):
+    return json.loads((folder / "trace.json").read_text(encoding="utf-8"))
+
+
+def test_real_encoder_to_replay_and_label_metrics(tmp_path):
+    folder = _record(tmp_path)
+    _write(folder, "labels.json", {"marker": "present", "frame": "after-02",
+                                   "marker_xy": [240, 210], "player_xy": [105, 107], "distance_m": 340})
+    report = analyze_event(folder)
+    assert report["eligible"] and report["outcome"] == "measured"
+    assert report["selected_frame"] == "after-00"
+    assert report["measurement"]["scale"]["meters_per_pixel"] == 2
+    assert report["measurement"]["distance_m"] == pytest.approx(340, abs=5)
+    assert report["timing_ms"]["baseline"] < 0 < report["timing_ms"]["after-00"]
+    assert report["evaluation"]["event_presence"] == "tp"
+    assert report["evaluation"]["errors"]["player_xy"] < 3
+    assert report["evaluation"]["errors"]["marker_xy"] < 3
+    assert report["evaluation"]["errors"]["distance_m"] < 5
+
+
+def test_batch_counts_absent_unlabeled_unsure_and_partial_separately(tmp_path):
+    run = tmp_path / "采集"
+    run.mkdir()
+    folders = [_record(run, i, marker=False) for i in range(1, 6)]
+    for i, label in enumerate(["absent", "present", "unsure", "absent"]):
+        _write(folders[i], "labels.json", {"marker": label})
+    trace = _trace(folders[3])
+    trace.update(status="partial", message="next_marker")
+    _write(folders[3], "trace.json", trace)
+    result = analyze_path(tmp_path)["summary"]
+    assert result["eligible"] == 4 and result["events"] == 5
+    assert result["event_presence"] == {"tn": 1, "fn": 1, "tp": 0, "fp": 0}
+    assert result["labels_on_eligible"] == dict(absent=1, present=1, unsure=1, unlabeled=1)
+
+
+def test_incomplete_reference_prediction_counts_in_coverage(tmp_path):
+    folder = _record(tmp_path, marker=False)
+    _write(folder, "labels.json", {"marker": "present", "frame": "after-01", "marker_xy": [20, 50]})
+    result = analyze_path(folder)["summary"]
+    assert result["reference_frame_errors"]["marker_xy"] == {"annotated": 1, "compared": 0, "mean_error": None}
+
+
+def test_live_window_excludes_late_marker_but_all_frames_and_labels_can_find_it(tmp_path):
+    folder = _record(tmp_path)
+    for key in ("after-00", "after-01", "after-02"):
+        (folder / f"{key}.png").write_bytes((folder / "baseline.png").read_bytes())
+    _write(folder, "labels.json", {"marker": "present", "frame": "after-03", "marker_xy": [240, 210]})
+    live = analyze_event(folder)
+    assert live["eligible"] and live["outcome"] == "no_marker"
+    assert live["evaluation"]["event_presence"] == "fn"
+    assert live["evaluation"]["errors"]["marker_xy"] < 3
+    assert live["evaluation"]["reference_in_window"] is False
+    full = analyze_event(folder, "all")
+    assert full["selected_frame"] == "after-03" and full["evaluation"]["event_presence"] == "tp"
+
+
+def test_timing_gap_and_competing_slots_never_duplicate_a_frame(tmp_path):
+    assert match_live_frames({"one": 170}) == {120: "one", 220: None, 350: None}
+    assert match_live_frames({"one": 170, "two": 271, "late": 701}) == {120: "one", 220: "two", 350: None}
+    folder = _record(tmp_path)
+    trace = _trace(folder)
+    trace["files"].pop("after-01")
+    _write(folder, "trace.json", trace)
+    assert analyze_event(folder)["eligible"] is False
+    assert analyze_event(folder, "all")["eligible"] is True
+
+
+def test_legacy_debug_entry_uses_same_scale_and_selected_frame(tmp_path):
+    folder = _record(tmp_path)
+    current = analyze_event(folder)
+    trace = _trace(folder)
+    trace["session_kind"] = "hotkey"
+    trace["context"]["live_config"] = trace["context"].pop("config")
+    for index, delay in enumerate((120, 220, 350)):
+        old_key, new_key = f"after-{index:02}", f"after-{delay}ms"
+        entry = trace["files"].pop(old_key)
+        new_name = new_key + ".png"
+        (folder / entry["path"]).rename(folder / new_name)
+        trace["files"][new_key] = dict(entry, path=new_name)
+    _write(folder, "trace.json", trace)
+    legacy = analyze_session(folder)
+    assert legacy["selected_frame"] == "after-120ms"
+    assert legacy["distance_m"] == current["measurement"]["distance_m"]
+    assert legacy["visual_player"] == current["measurement"]["player_xy"]
+
+
+@pytest.mark.parametrize("damage", ["outside", "missing", "shape", "timestamp", "garbage", "badlabel"])
+def test_bad_sample_is_reported_without_losing_other_events(tmp_path, damage):
+    folder = _record(tmp_path)
+    _record(tmp_path, 2)
+    trace = _trace(folder)
+    entry = trace["files"]["after-00"]
+    if damage == "outside":
+        entry["path"] = "../event-000002/after-00.png"
+    elif damage == "missing":
+        (folder / "before-00.png").unlink()
+    elif damage == "shape":
+        entry["shape"][1] += 1
+    elif damage == "timestamp":
+        entry["offset_ms"] = -5
+    elif damage == "garbage":
+        (folder / "after-01.png").write_bytes(b"broken")
+    else:
+        _write(folder, "labels.json", {"marker": "present", "frame": "after-00", "marker_xy": [-1, 200]})
+    _write(folder, "trace.json", trace)
+    result = analyze_path(tmp_path)
+    assert result["summary"]["events"] == 2 and result["summary"]["invalid"] == 1
+    assert result["events"][0]["error"] and result["events"][1]["outcome"] == "measured"
+
+
+def test_excludes_black_baseline_from_metrics_and_never_replaces_it_with_post(tmp_path):
+    folder = _record(tmp_path)
+    ok, png = cv2.imencode(".png", np.zeros((480, 479, 3), np.uint8))
+    assert ok
+    (folder / "baseline.png").write_bytes(png.tobytes())
+    _write(folder, "labels.json", {"marker": "absent"})
+    result = analyze_path(folder)
+    assert result["events"][0]["outcome"] == "no_baseline"
+    assert result["events"][0]["black_frames"] == ["baseline"]
+    assert result["summary"]["event_presence"]["tn"] == 0
+
+
+def test_cli_reports_damage_and_refuses_to_overwrite_existing_file(tmp_path):
+    folder = _record(tmp_path)
+    output = tmp_path / "report.json"
+    sheet = tmp_path / "总览.png"
+    assert main([str(folder), "--report", str(output), "--sheet", str(sheet)]) == 0
+    with Image.open(sheet) as image:
+        assert image.format == "PNG" and image.height > 248
+    assert main([str(folder), "--report", str(output)]) == 2
+    assert json.loads(output.read_text(encoding="utf-8"))["summary"]["events"] == 1
+    (folder / "after-01.png").unlink()
+    assert main([str(folder)]) == 1
+    assert main([str(tmp_path / "不存在")]) == 2

@@ -12,8 +12,16 @@ class MapRoi:
     width_ratio: float = 0.1871
     height_ratio: float = 0.3000
 
+    def is_valid(self) -> bool:
+        return (0 <= self.x_ratio < 1 and 0 <= self.y_ratio < 1
+                and 0 < self.width_ratio and 0 < self.height_ratio
+                and self.x_ratio + self.width_ratio <= 1.0000000001
+                and self.y_ratio + self.height_ratio <= 1.0000000001)
+
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "MapRoi":
+        if data is not None and not isinstance(data, dict):
+            raise ValueError("map_roi 必须是对象")
         values = data or {}
         defaults = cls()
         return cls(
@@ -49,6 +57,8 @@ class AppConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "AppConfig":
+        if data is not None and not isinstance(data, dict):
+            raise ValueError("配置必须是对象")
         values = data or {}
         return cls(
             screen_index=int(values.get("screen_index", 0)),

@@ -1,0 +1,305 @@
+"""Inspect recorded War Thunder minimap events without a game or GUI."""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import sys
+from collections import Counter
+from dataclasses import asdict
+from pathlib import Path
+from typing import Iterator
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw
+
+from .cli import configure_console
+from .detection import detect_player_arrow
+from .measurement import LIVE_POST_DELAYS_MS, best_marker_frame, inspect_scale, select_marker_frame
+from .models import AppConfig, MarkerCandidate, distance_from_pixels
+from .replay_io import event_file, read_json_object, read_rgb_frame
+
+
+def _number(value: object, name: str) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError(f"{name} 必须是有限数值")
+    return float(value)
+
+
+def measure_marker(image: np.ndarray, marker: MarkerCandidate, config: AppConfig) -> dict:
+    player = detect_player_arrow(image, marker)
+    scale = inspect_scale(image, config)
+    distance = None
+    if player is not None and scale.meters_per_pixel is not None:
+        distance = distance_from_pixels(player, (marker.x, marker.y), scale.meters_per_pixel)
+    return {
+        "marker_xy": [marker.x, marker.y],
+        "player_xy": player,
+        "distance_m": distance,
+        "scale": asdict(scale),
+    }
+
+
+def _evaluate(label: dict, report: dict, post: dict, measure_frame) -> dict:
+    expectation = label.get("marker")
+    if expectation not in ("present", "absent", "unsure"):
+        raise ValueError("labels.json 的 marker 应为 present、absent 或 unsure")
+    predicted = report["selected_frame"] is not None
+    result = {"marker": expectation, "event_presence": None,
+              "reference_frame": None, "errors": {}}
+    if expectation != "unsure":
+        result["event_presence"] = (
+            ("tp" if predicted else "fn") if expectation == "present"
+            else ("fp" if predicted else "tn")
+        )
+    fields = {"marker_xy", "player_xy", "distance_m"} & label.keys()
+    if not fields:
+        return result
+    key = label.get("frame")
+    if expectation != "present" or not isinstance(key, str) or key not in post:
+        raise ValueError("坐标或距离标注需要 marker=present 及有效的按键后 frame")
+    result["reference_frame"] = key
+    measured = measure_frame(key)
+    height, width, _ = post[key]["shape"]
+    for field in sorted(fields):
+        expected = label[field]
+        observed = measured.get(field)
+        if field == "distance_m":
+            expected = _number(expected, field)
+            if expected < 0:
+                raise ValueError("distance_m 不可为负数")
+            error = abs(observed - expected) if observed is not None else None
+        else:
+            if not isinstance(expected, list) or len(expected) != 2:
+                raise ValueError(f"{field} 应为 [x, y]")
+            x, y = (_number(v, field) for v in expected)
+            if not (0 <= x < width and 0 <= y < height):
+                raise ValueError(f"{field} 超出截图范围")
+            error = math.dist((x, y), observed) if observed is not None else None
+        result["errors"][field] = error
+    return result
+
+
+LIVE_TOLERANCE_MS = 55  # Recorder samples every ~80 ms; allow scheduling jitter.
+
+
+def match_live_frames(offsets: dict[str, float]) -> dict[int, str | None]:
+    """Match distinct samples to GUI timers. Max coverage, then min total time error."""
+    states = {0: (0.0, {})}
+    for key in sorted(offsets, key=lambda k: (offsets[k], k)):
+        # Freeze prior states so one physical frame can fill at most one slot.
+        for mask, (cost, slots) in list(states.items()):
+            for i, delay in enumerate(LIVE_POST_DELAYS_MS):
+                delta = abs(offsets[key] - delay)
+                if delta > LIVE_TOLERANCE_MS or mask & (1 << i):
+                    continue
+                new_mask = mask | (1 << i)
+                if new_mask not in states or cost + delta < states[new_mask][0]:
+                    states[new_mask] = cost + delta, {**slots, delay: key}
+    best_mask = max(states, key=lambda m: (m.bit_count(), -states[m][0]))
+    return {delay: states[best_mask][1].get(delay) for delay in LIVE_POST_DELAYS_MS}
+
+
+def analyze_event(folder: Path, mode: str = "live") -> dict:
+    if mode not in ("live", "all"):
+        raise ValueError("回放模式需要为 live 或 all")
+    trace = read_json_object(event_file(folder, "trace.json"))
+    if trace.get("schema_version") != 1 or trace.get("session_kind") != "recording":
+        raise ValueError("需要 v1 采集事件；旧版调试记录请使用 scripts/replay_debug.py")
+    status = trace.get("status")
+    if status not in ("complete", "partial"):
+        raise ValueError(f"未知的采集状态 {status!r}")
+    context, files = trace.get("context"), trace.get("files")
+    if not isinstance(context, dict) or not isinstance(context.get("config"), dict):
+        raise ValueError("缺少采集时的 context.config")
+    config = AppConfig.from_dict(context["config"])
+    if not isinstance(files, dict):
+        raise ValueError("缺少 files 对象")
+    offsets = {}
+    for key, entry in files.items():
+        if not re.fullmatch(r"(?:before-\d+|baseline|after-\d+)", key) or not isinstance(entry, dict):
+            raise ValueError(f"无法识别的截图条目: {key}")
+        offset = offsets[key] = _number(entry.get("offset_ms"), f"{key}.offset_ms")
+        if key.startswith("after-") != (offset >= 0):
+            raise ValueError(f"{key} 与记录时间正负不一致")
+    if "baseline" in offsets and any(t > offsets["baseline"] for t in offsets.values() if t < 0):
+        raise ValueError("baseline 并非最后一张按键前截图")
+    keys = sorted(files, key=offsets.get)
+    post = {key: files[key] for key in keys if key.startswith("after-")}
+    shapes = [files[key].get("shape") for key in keys]
+    if any(shape != shapes[0] for shape in shapes):
+        raise ValueError("同一事件中截图区域尺寸变化，无法比较像素")
+    report = {
+        "session": trace.get("session_id"), "recorded_status": status, "mode": mode,
+        "recorded_message": trace.get("message"), "timing_ms": {key: offsets[key] for key in keys},
+        "black_frames": [], "baseline_candidates": [], "frames": [], "selected_frame": None,
+        "measurement": None, "evaluation": None, "live_slots": {},
+    }
+
+    def usable(key):
+        image = read_rgb_frame(folder, key, files[key])
+        if not image.any():
+            report["black_frames"].append(key)
+            return None
+        return image
+
+    # Validate even unused pre-roll PNGs. Keep only the baseline and one post
+    # image in memory during detection, then reopen the chosen frame for OCR.
+    baseline = None
+    for key in keys:
+        if key not in post:
+            image = usable(key)
+            if key == "baseline":
+                baseline = image
+
+    def after_images() -> Iterator[tuple[str, np.ndarray]]:
+        for key in post:
+            image = usable(key)
+            if image is not None:
+                yield key, image
+
+    by_key = {}
+    observations = []
+    if baseline is None:
+        for _ in after_images():
+            pass
+        report["outcome"] = "no_baseline"
+    else:
+        before, observations, best = select_marker_frame(baseline, after_images())
+        report["baseline_candidates"] = [asdict(c) for c in before]
+        by_key = {obs.key: obs.selected for obs in observations}
+        report["frames"] = [asdict(obs) for obs in observations]
+        report["outcome"] = "no_marker" if by_key else "no_post"
+    slots = match_live_frames({key: offsets[key] for key in post if key not in report["black_frames"]})
+    report["live_slots"] = {str(delay): key for delay, key in slots.items()}
+    if observations:
+        if mode == "live":
+            best = best_marker_frame(obs for obs in observations if obs.key in slots.values())
+            if not any(slots.values()):
+                report["outcome"] = "no_live_frames"
+        report["selected_frame"] = best.key if best else None
+
+    def measure_frame(key: str) -> dict:
+        marker = by_key.get(key)
+        if marker is None:
+            return {}
+        if key == report["selected_frame"] and report["measurement"] is not None:
+            return report["measurement"]
+        return measure_marker(read_rgb_frame(folder, key, post[key]), marker, config)
+
+    if report["selected_frame"] is not None:
+        result = report["measurement"] = measure_frame(report["selected_frame"])
+        report["outcome"] = ("no_player" if result["player_xy"] is None else
+                             "no_scale" if result["distance_m"] is None else "measured")
+    # Keep incomplete/black captures visible without treating them as
+    # recognition failures or allowing them to inflate true negatives.
+    report["eligible"] = (status == "complete" and baseline is not None and bool(by_key)
+                          and not report["black_frames"] and (mode == "all" or all(slots.values())))
+    label_path = event_file(folder, "labels.json")
+    if label_path.is_file():
+        report["evaluation"] = _evaluate(read_json_object(label_path), report, post, measure_frame)
+        reference = report["evaluation"]["reference_frame"]
+        if reference:
+            report["evaluation"]["reference_in_window"] = mode == "all" or reference in slots.values()
+    return report
+
+
+def summarize(events: list[dict]) -> dict:
+    counts = Counter()
+    comparisons = {field: [] for field in ("marker_xy", "player_xy", "distance_m")}
+    labels = Counter()
+    for event in events:
+        if not event.get("eligible"):
+            continue
+        evaluation = event.get("evaluation")
+        if not evaluation:
+            labels["unlabeled"] += 1
+            continue
+        labels[evaluation["marker"]] += 1
+        if evaluation["event_presence"]:
+            counts[evaluation["event_presence"]] += 1
+        for field, error in evaluation["errors"].items():
+            comparisons[field].append(error)
+    errors = {}
+    for field, values in comparisons.items():
+        scored = [value for value in values if value is not None]
+        errors[field] = {"annotated": len(values), "compared": len(scored),
+                         "mean_error": sum(scored) / len(scored) if scored else None}
+    return {"events": len(events), "invalid": sum("error" in event for event in events),
+            "eligible": sum(bool(event.get("eligible")) for event in events),
+            "labels_on_eligible": dict(labels), "event_presence": {k: counts[k] for k in ("tp", "fp", "tn", "fn")},
+            "reference_frame_errors": errors}
+
+
+def analyze_path(root: Path, mode: str = "live") -> dict:
+    if not root.is_dir():
+        raise ValueError(f"目录不存在: {root}")
+    if (root / "trace.json").is_file():
+        folders = [root]
+    else:
+        # Include incomplete event directories so missing traces are reported.
+        folders = sorted(p for pattern in ("event-*", "*/event-*") for p in root.glob(pattern)
+                         if p.is_dir() and not p.name.endswith(".tmp"))
+    if not folders:
+        raise ValueError("目录内没有采集事件")
+    events = []
+    for folder in folders:
+        try:
+            event = analyze_event(folder, mode)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, cv2.error,
+                Image.DecompressionBombError) as exc:
+            event = {"error": str(exc), "eligible": False}
+        event["folder"] = str(folder.relative_to(root))
+        events.append(event)
+    return {"summary": {"mode": mode, "live_tolerance_ms": LIVE_TOLERANCE_MS, **summarize(events)},
+            "events": events}
+
+
+def write_contact_sheet(folder: Path, report: dict, path: Path):
+    """Create a chronological, unannotated view for offline human review."""
+    keys = list(report["timing_ms"])
+    if not keys:
+        raise ValueError("该事件没有可预览的图片")
+    width, height = 248, 248
+    columns = min(4, len(keys))
+    sheet = Image.new("RGB", (columns * width, math.ceil(len(keys) / columns) * height), "#202020")
+    draw = ImageDraw.Draw(sheet)
+    for i, key in enumerate(keys):
+        x, y = (i % columns) * width, (i // columns) * height
+        with Image.open(event_file(folder, f"{key}.png")) as frame:
+            frame.thumbnail((width - 8, height - 25), Image.Resampling.LANCZOS)
+            sheet.paste(frame, (x + 4, y + 21))
+        draw.text((x + 4, y + 4), f"{key}   {report['timing_ms'][key]:+.1f} ms", fill="white")
+    with path.open("xb") as output:
+        sheet.save(output, format="PNG")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="离线回放 WTMapDistance 采集事件并评估可选人工标注")
+    parser.add_argument("folder", type=Path, help="单个事件、单次采集或整个数据集目录")
+    parser.add_argument("--mode", choices=("live", "all"), default="live",
+                        help="默认按实时界面的 120/220/350 ms 取帧；all 使用录制全窗口")
+    parser.add_argument("--report", type=Path, help="保存完整 UTF-8 JSON 到一个新文件，终端只显示汇总")
+    parser.add_argument("--sheet", type=Path, help="为单个事件生成按时间排列的 PNG 总览，保留原图")
+    args = parser.parse_args(argv)
+    try:
+        result = analyze_path(args.folder, args.mode)
+        if args.sheet:
+            if not (args.folder / "trace.json").is_file() or result["summary"]["invalid"]:
+                raise ValueError("--sheet 需要一个可读取的单独事件目录")
+            write_contact_sheet(args.folder, result["events"][0], args.sheet)
+        if args.report:
+            with args.report.open("x", encoding="utf-8") as output:
+                json.dump(result, output, ensure_ascii=False, indent=2, allow_nan=False)
+        print(json.dumps(result["summary"] if args.report else result, ensure_ascii=False, indent=2, allow_nan=False))
+        return 1 if result["summary"]["invalid"] else 0
+    except (ValueError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    configure_console()
+    raise SystemExit(main())

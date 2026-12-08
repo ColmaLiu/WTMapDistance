@@ -9,9 +9,9 @@ from .models import MapRoi
 
 def screen_for_index(index: int) -> QScreen | None:
     screens = QApplication.screens()
-    if not screens:
+    if not 0 <= index < len(screens):
         return None
-    return screens[max(0, min(index, len(screens) - 1))]
+    return screens[index]
 
 
 def qimage_to_rgb(image: QImage) -> np.ndarray:
@@ -25,7 +25,7 @@ def qimage_to_rgb(image: QImage) -> np.ndarray:
 
 def capture_map_roi(screen_index: int, roi: MapRoi) -> np.ndarray | None:
     screen = screen_for_index(screen_index)
-    if screen is None:
+    if screen is None or not roi.is_valid():
         return None
     geometry = screen.geometry()
     x = round(geometry.width() * roi.x_ratio)

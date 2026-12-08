@@ -103,5 +103,5 @@ def foreground_process() -> tuple[str, str]:
 
 
 def is_war_thunder_foreground() -> bool:
-    process_name, title = foreground_process()
-    return process_name.casefold() in {"aces.exe", "aces64.exe"} or "war thunder" in title.casefold()
+    process_name, _ = foreground_process()
+    return process_name.casefold() in {"aces.exe", "aces64.exe"}
