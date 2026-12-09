@@ -65,7 +65,11 @@ internal sealed class TelemetryTest
                         {
                             string self = "{\"icon\":\"PLAYER\",\"x\":0.25,\"y\":0.5,\"name\":\"do-not-record\"}";
                             string objects = Mode == 1 ? "[" + self + "," + self + "]" : "[" + self + "]";
-                            body = Encoding.UTF8.GetBytes(Mode == 5 ? "{" : objects);
+                            if (Mode == 5) objects = "{";
+                            if (Mode == 6) objects = "{}";
+                            if (Mode == 7) objects = "{\"objects\":" + objects + "}";
+                            if (Mode == 8) objects = "{\"valid\":false,\"objects\":" + objects + "}";
+                            body = Encoding.UTF8.GetBytes(objects);
                         }
                         else if (path == "/map.img?gen=1" || path == "/map.img?gen=9")
                         {
@@ -111,8 +115,20 @@ internal sealed class TelemetryTest
             using (var source = new Telemetry(dir, fixture.Port))
             {
                 double before = Now();
+                fixture.Mode = 6;
                 source.Start();
+                var missing = Wait(source, "no_player", "ok");
+                Check((string)missing["player_status"] == "bad_objects" && (string)missing["objects_shape"] == "object");
+                Check(missing["player_xy"] == null && missing.ContainsKey("map") && fixture.Images == 1);
+                string firstHash = (string)missing["map_image_sha256"];
+                Check(File.Exists(Path.Combine(dir, "maps", firstHash + ".png")));
+                fixture.Mode = 7;
                 var sample = Wait(source, "ok", "ok");
+                Check((string)sample["objects_shape"] == "object.objects" && (string)sample["map_image_sha256"] == firstHash);
+                fixture.Mode = 8;
+                Check((string)Wait(source, "no_player", "ok")["player_status"] == "objects_unavailable");
+                fixture.Mode = 0;
+                sample = Wait(source, "ok", "ok");
                 var info = (Dictionary<string, object>)sample["map"];
                 Check((int)info["map_generation"] == 1 && ((double[])info["grid_steps"])[1] == 125);
                 Check(((double[])sample["player_xy"])[0] == .25);
@@ -134,7 +150,7 @@ internal sealed class TelemetryTest
                 fixture.Mode = 4;
                 Check(Wait(source, "ok", "invalid_image")["map_image_sha256"] == null);
                 fixture.Mode = 5;
-                Wait(source, "bad_json", null);
+                Check((string)Wait(source, "no_player", "ok")["player_status"] == "bad_json");
             }
             Console.WriteLine("8111 telemetry, stale/future rejection, map changes, invalid data, JPEG-to-PNG and SHA-256 passed.");
         }

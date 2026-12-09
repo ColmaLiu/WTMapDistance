@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -118,14 +119,21 @@ namespace WTMapRecorder
                 info = MapInfo();
                 string key = json.Serialize(info);
                 double begin = Now();
-                double[] player = ReadPlayer(GetJson("/map_obj.json"));
+                double[] player = null;
+                string playerError = null, objectsShape = null;
+                try { player = ReadPlayer(GetJson("/map_obj.json"), out objectsShape); }
+                catch (Unavailable ex) { playerError = ex.Message; }
                 double end = Now();
+                // Keep the map usable when player data is missing, but never
+                // attach either endpoint's response across a map transition.
                 if (json.Serialize(MapInfo()) != key) throw new Unavailable("map_changed");
                 if (key != geometryKey) ResetMap(key);
                 observed = (begin + end) / 2;
                 sample = Status(player == null ? "no_player" : "ok");
                 sample["map"] = info;
                 sample["player_xy"] = player;
+                if (playerError != null) sample["player_status"] = playerError;
+                if (objectsShape != null) sample["objects_shape"] = objectsShape;
                 sample["request_ms"] = Math.Round((end - begin) * 1000);
                 sample["map_image_sha256"] = imageHash;
                 sample["map_image_status"] = imageStatus;
@@ -233,9 +241,9 @@ namespace WTMapRecorder
             var result = new Dictionary<string, object>();
             foreach (string key in new[] { "map_min", "map_max", "grid_steps", "grid_size", "grid_zero" })
             {
-                var pair = Field(raw, key) as object[];
+                var pair = Field(raw, key) as IList;
                 double x, y;
-                if (pair == null || pair.Length != 2 || !Number(pair[0], out x) || !Number(pair[1], out y)) continue;
+                if (pair == null || pair.Count != 2 || !Number(pair[0], out x) || !Number(pair[1], out y)) continue;
                 if ((key == "grid_steps" || key == "grid_size") && (x <= 0 || y <= 0)) continue;
                 result[key] = new double[] { x, y };
             }
@@ -250,10 +258,20 @@ namespace WTMapRecorder
             return result;
         }
 
-        private static double[] ReadPlayer(object data)
+        private static double[] ReadPlayer(object data, out string objectsShape)
         {
-            var list = data as object[];
-            if (list == null) throw new Unavailable("bad_objects");
+            objectsShape = null;
+            var list = data as IList;
+            if (list == null)
+            {
+                var envelope = data as Dictionary<string, object>;
+                objectsShape = envelope != null ? "object" : data == null ? "null" : data.GetType().Name;
+                if (envelope != null && object.Equals(Field(envelope, "valid"), false))
+                    throw new Unavailable("objects_unavailable");
+                if (envelope != null) list = Field(envelope, "objects") as IList;
+                if (list == null) throw new Unavailable("bad_objects");
+                objectsShape = "object.objects";
+            }
             Dictionary<string, object> player = null;
             foreach (object entry in list)
             {

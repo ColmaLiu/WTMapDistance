@@ -270,7 +270,21 @@ namespace WTMapRecorder
                     Thread.Sleep(50 << attempt);
                 }
             }
-            report(String.Format("{0}  {1}  {2}  ({3} JPG)", name, status, message, files.Count));
+            report(String.Format("{0}  {1}  {2}  ({3} JPG){4}", name, status, message, files.Count,
+                                 MapSummary(e.Context)));
+        }
+
+        static string MapSummary(Dictionary<string, object> context)
+        {
+            object value;
+            if (context == null || !context.TryGetValue("telemetry_at_trigger", out value)) return "";
+            var snap = value as Dictionary<string, object>;
+            if (snap == null || !snap.TryGetValue("status", out value)) return "";
+            string status = value as string;
+            string map = snap.TryGetValue("map_image_status", out value) ? value as string : status;
+            string player = status == "ok" ? "已取得" : snap.TryGetValue("player_status", out value)
+                ? Convert.ToString(value) : status;
+            return "  8111 点标时底图 " + (map == "ok" ? "就绪" : map) + " / 本人位置 " + player;
         }
     }
 }
