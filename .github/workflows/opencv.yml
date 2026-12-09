@@ -1,0 +1,41 @@
+name: Build OpenCV
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'scripts/build_opencv.ps1'
+      - '.github/workflows/opencv.yml'
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: opencv/opencv
+          ref: 0654a42e19215ef25b1d367d822f3c630447e7c7
+          path: build/opencv-source
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - run: .\scripts\build_opencv.ps1 -Source build/opencv-source
+      - name: Test application with the built module
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = (Resolve-Path 'build/cv-runtime').Path
+          python -c "import cv2, os; from pathlib import Path; assert Path(cv2.__file__).parent == Path(os.environ['PYTHONPATH'])"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\dxgi\build.cmd
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pytest -q tests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cv2-windows-x64-cp312
+          path: build/cv-runtime/
+          if-no-files-found: error

@@ -1,0 +1,31 @@
+name: Build NumPy wheel
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/numpy-wheel.yml'
+permissions:
+  contents: read
+jobs:
+  wheel:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Build with NumPy's bundled linear algebra routines
+        shell: pwsh
+        run: |
+          $source = 'https://files.pythonhosted.org/packages/4e/3a/8770c288c47f0b5c2a786d3c20e79f66fd245f2d42cd232d7cd5e00e83e5/numpy-2.5.5.tar.gz#sha256=5cddc243c75114ba845f01b1f87aca1572dbf7b6c2d88636ed3e1d2bccd7f1bf'
+          python -m pip wheel --no-deps --wheel-dir wheels '-Csetup-args=-Dblas-order=[]' '-Csetup-args=-Dlapack-order=[]' $source
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $wheel = (Get-Item wheels/*.whl).FullName
+          python -m pip install --no-deps $wheel
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -c "import numpy as n; assert n.__version__ == '2.5.5'; assert n.allclose(n.linalg.solve([[2,1],[1,2]], [3,3]), [1,1]); assert n.linalg.norm([3,4]) == 5"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: numpy-windows-x64
+          path: wheels/*.whl
+          if-no-files-found: error
