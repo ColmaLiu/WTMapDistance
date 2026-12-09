@@ -27,7 +27,8 @@ from .game_map import GameMapSampler
 from .hotkey import HotkeyListener, hotkey_to_qt_sequence, validate_hotkey
 from .live_minimap import LiveFrame, crop, locate_frame, prepare_event
 from .map_registration import MapRegistrar
-from .main_window import GridCalibrationDialog, MainWindow
+from .grid_calibration import GridCalibrationDialog
+from .main_window import MainWindow
 from .measurement import LIVE_POST_DELAYS_MS, measure_marker, select_marker_frame
 from .minimap_locator import MiniMapLocator
 from .models import (
@@ -78,7 +79,7 @@ class ApplicationController(QObject):
         self._debug_baseline_age_ms: float | None = None
 
         self.hotkey.activated.connect(self._on_hotkey)
-        self.hotkey.failed.connect(lambda text: self._log(f"热键监听失败: {text}"))
+        self.hotkey.failed.connect(self._hotkey_failed)
         self.window.monitoringToggled.connect(self.set_monitoring)
         self.window.testRequested.connect(self.test_current_map)
         self.window.previewRequested.connect(self.preview_overlay)
@@ -93,10 +94,11 @@ class ApplicationController(QObject):
         self.window.show()
         hotkey_display = hotkey_to_qt_sequence(self.config.hotkey)
         self.window.set_hotkey_display(hotkey_display)
-        self.hotkey.start()
         self._start_sampler()
         self.baseline_timer.start()
-        self._log(f"已启动。监听 {hotkey_display}，按键会原样传递给游戏。")
+        self.hotkey.start()
+        if self._monitoring:
+            self._log(f"已启动。监听 {hotkey_display}，按键会原样传递给游戏。")
 
     def shutdown(self) -> None:
         self._worker.shutdown(wait=False, cancel_futures=True)
@@ -112,8 +114,10 @@ class ApplicationController(QObject):
         self._monitoring = active
         if active:
             self._start_sampler()
-            self.hotkey.start()
             self.baseline_timer.start()
+            self.hotkey.start()
+            if not self._monitoring:
+                return
         else:
             self._stop_sampler()
             self.hotkey.stop()
@@ -121,6 +125,13 @@ class ApplicationController(QObject):
             self._release_game_capture()
             self._cancel_capture("监听已停止")
         self._log("监听已开启" if active else "监听已停止")
+
+    def _hotkey_failed(self, detail: str) -> None:
+        self.window.listener_failed()
+        self.window.begin_measurement("热键监听失败")
+        message = f"热键监听失败：{detail}"
+        self.window.set_detection_status(message, error=True)
+        self._log(message)
 
     def _start_sampler(self) -> None:
         if self._sampler is None:
@@ -133,27 +144,37 @@ class ApplicationController(QObject):
             self._sampler = None
 
     def save_config(self, config: AppConfig) -> None:
+        problem = ""
         if not config.map_roi.is_valid():
-            self._log("小地图区域必须有面积且完整位于所选显示器内，设置未保存")
-            return
-        if not validate_hotkey(config.hotkey):
-            self._log(f"小队标记键无效: {config.hotkey}")
+            problem = "备用截图区域必须有面积，且完整位于显示器内"
+        elif not validate_hotkey(config.hotkey):
+            problem = f"小队标记键无效：{config.hotkey}"
+        if problem:
+            self.window.settings.set_feedback(problem, error=True)
+            self._log(problem)
             return
         old_hotkey = self.config.hotkey
         config.overlay_x_ratio = self.config.overlay_x_ratio
         config.overlay_y_ratio = self.config.overlay_y_ratio
         config.overlay_scale = self.config.overlay_scale
         config.overlay_duration_ms = self.config.overlay_duration_ms
+        try:
+            self.store.save(config)
+        except OSError as exc:
+            message = f"保存设置失败：{exc}"
+            self.window.settings.set_feedback(message, error=True)
+            self._log(message)
+            return
         self.config = config
-        self.store.save(config)
         if config.hotkey != old_hotkey:
             self.hotkey.hotkey = config.hotkey
-            if self._monitoring:
-                self.hotkey.start()
             hotkey_display = hotkey_to_qt_sequence(config.hotkey)
             self.window.set_hotkey_display(hotkey_display)
+            if self._monitoring:
+                self.hotkey.start()
             self._log(f"小队标记键已改为 {hotkey_display}")
         self._cancel_capture("设置已更新")
+        self.window.settings.set_feedback("设置已保存")
         self._log("设置已保存")
 
     def save_overlay_placement(self, x_ratio: float, y_ratio: float, scale: float) -> None:
@@ -245,6 +266,7 @@ class ApplicationController(QObject):
         live = self.window.current_config()
         if live.restrict_to_game and not is_war_thunder_foreground():
             return
+        self.window.begin_measurement("等待黄标出现")
         if self._baseline and self._baseline.sample.end >= trigger_monotonic:
             # The native hotkey callback may have queued its Qt signal while a
             # timer callback was reading a newer WGC frame.
@@ -264,7 +286,6 @@ class ApplicationController(QObject):
         self._generation += 1
         generation = self._generation
         self._post_frames.clear()
-        self.window.set_detection_status("等待黄标出现")
         elapsed = round(1000 * (monotonic() - trigger_monotonic))
         for delay in LIVE_POST_DELAYS_MS:
             QTimer.singleShot(max(0, delay - elapsed), lambda delay_ms=delay: self._capture_post_frame(delay_ms, generation))
@@ -346,6 +367,7 @@ class ApplicationController(QObject):
                         selected=asdict(candidate) if candidate else None,
                     )
             if best is None or best.selected is None:
+                self.window.show_preview(next(reversed(post.values())).rgb)
                 self._fail("未找到新增或移动的黄色感叹号", stage="candidate_selection")
                 return
             sample = post[best.key]
@@ -358,10 +380,10 @@ class ApplicationController(QObject):
                     choice_count=sum(item.selected is not None for item in observations),
                 )
             result = self._calculate(frame, marker, sample.telemetry, self._post_frames[best.key].basemap_rgb)
+            self.window.show_preview(frame, result)
             if result is None:
                 return
             self._show_result(result)
-            self.window.show_preview(frame)
             if self._debug_session:
                 self._debug_save_image(
                     "selected-annotated",
@@ -404,6 +426,7 @@ class ApplicationController(QObject):
         measurement = measure_marker(frame, marker, config, telemetry=telemetry, map_rgb=map_rgb,
                                      registration_cache=self._registrar)
         scale = measurement["scale"]
+        self.window.player_status.setText(measurement.get("player_source") or "未能确定本人位置")
         self.window.scale_status.setText(scale["source"] or "未能确定地图尺度")
         if self._debug_session:
             self._debug_event("scale_measurements", **scale)
@@ -420,7 +443,7 @@ class ApplicationController(QObject):
         return DistanceResult(measurement["distance_m"], measurement["source"],
                               tuple(measurement["player_xy"]), tuple(measurement["marker_xy"]))
 
-    def _show_result(self, result: DistanceResult) -> None:
+    def _show_result(self, result: DistanceResult, *, preview: bool = False) -> None:
         if self.overlay_editor.editing:
             self.overlay_editor.finish_edit()
         text = format_distance(result.distance_m)
@@ -433,8 +456,8 @@ class ApplicationController(QObject):
             duration_ms=self.config.overlay_duration_ms,
             scale=self.config.overlay_scale,
         )
-        self.window.set_detection_status(text)
-        self._log(f"{text}（{result.source}）")
+        self.window.set_distance(result.distance_m, preview=preview)
+        self._log(f"{'地图测试 · ' if preview else ''}{text}（{result.source}）")
 
     def _persist_debug_frames(self, baseline, post) -> None:
         if self._debug_session is None:
@@ -606,8 +629,12 @@ class ApplicationController(QObject):
 
     def _preview_map(self, *, calibration: bool) -> None:
         if self._busy:
-            self._log("正在处理地图，请稍后再试")
+            message = "正在处理地图，请稍后再试"
+            if calibration:
+                self.window.settings.set_feedback(message, error=True)
+            self._log(message)
             return
+        self.window.begin_measurement("正在定位小地图")
         live = self.window.current_config()
         frame = None
         if not live.restrict_to_game or is_war_thunder_foreground():
@@ -617,24 +644,28 @@ class ApplicationController(QObject):
             if self._preview_settings != (live.screen_index, live.map_roi, live.restrict_to_game):
                 frame = replace(frame, configured_roi=None)
         if frame is None:
-            self._fail("请先在开启监听时切到游戏显示小地图，再返回测试或校准")
+            self._preview_error("请先在开启监听时切到游戏显示小地图，再返回测试或校准", calibration)
             return
         self._busy = True
-        self.window.set_detection_status("正在定位小地图")
         future = self._worker.submit(locate_frame, self._locator, frame)
         self._when_ready(self._generation, future,
                          lambda result: self._preview_ready(result, frame, calibration))
+
+    def _preview_error(self, message: str, calibration: bool) -> None:
+        if calibration:
+            self.window.settings.set_feedback(message, error=True)
+        self._fail(message)
 
     def _preview_ready(self, future, frame: LiveFrame, calibration: bool) -> None:
         self._busy = False
         try:
             region = future.result()
         except Exception as exc:
-            self._fail(f"小地图定位失败: {exc}")
+            self._preview_error(f"小地图定位失败：{exc}", calibration)
             return
         if region is None:
             self.window.region_status.setText("定位失败")
-            self._fail("无法自动定位小地图，配置区域也未落在游戏画面内")
+            self._preview_error("无法自动定位小地图，配置区域也未落在游戏画面内", calibration)
             return
         age = max(0, monotonic() - frame.sample.end)
         self.window.region_status.setText(f"{region.source} · {age:.1f} 秒前的画面")
@@ -645,7 +676,7 @@ class ApplicationController(QObject):
             dialog = GridCalibrationDialog(sample.rgb, self.window)
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 spacing = dialog.spacing_px()
-                self.window.grid_spacing.setValue(spacing)
+                self.window.settings.grid_spacing.setValue(spacing)
                 self._log(f"手动网格间距已设为 {spacing:.1f} px，请保存设置")
             return
         candidates = detect_marker_candidates(sample.rgb)
@@ -654,7 +685,8 @@ class ApplicationController(QObject):
             return
         result = self._calculate(sample.rgb, candidates[0], sample.telemetry, frame.basemap_rgb)
         if result:
-            self._show_result(result)
+            self.window.show_preview(sample.rgb, result)
+            self._show_result(result, preview=True)
 
     def preview_overlay(self) -> None:
         if self.overlay_editor.editing:
@@ -682,7 +714,7 @@ class ApplicationController(QObject):
             self.overlay_editor.finish_edit()
         if finalize_debug and self._debug_session:
             self._debug_finalize("failed", message, failure_stage=stage)
-        self.window.set_detection_status(message)
+        self.window.set_detection_status(message, error=True)
         self._log(message)
         live = self.window.current_config()
         self.overlay.show_message(

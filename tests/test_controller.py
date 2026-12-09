@@ -41,6 +41,49 @@ def test_missing_baseline_does_not_use_a_post_trigger_screenshot(controller, mon
     assert messages == ["baseline_capture"] and not controller._busy
 
 
+def test_listener_failure_clears_last_distance_and_retry_restores_instructions(controller, monkeypatch):
+    window = controller.window
+    window.set_distance(126.33)
+    monkeypatch.setattr(controller, "_start_sampler", lambda: None)
+    monkeypatch.setattr(controller.hotkey, "start", lambda: None)
+    controller.hotkey.failed.emit("无法注册")
+    assert not controller._monitoring and not controller.baseline_timer.isActive()
+    assert window.distance_value.text() == "—" and not window.distance_unit.text()
+    assert "无法注册" in window.detection_status.text()
+    window.set_hotkey_display("F8")
+    assert window.monitoring_status.property("state") == "error"
+    window.monitor_button.click()
+    assert controller._monitoring and controller.baseline_timer.isActive()
+    assert "F8" in window.detection_status.text()
+    assert window.monitoring_status.property("state") == "active"
+
+
+def test_settings_show_save_and_calibration_outcomes_in_place(controller, monkeypatch):
+    page = controller.window.settings
+    saved = []
+    monkeypatch.setattr(controller.store, "save", saved.append, raising=False)
+    page.roi_x.setValue(.98)
+    page.save_button.click()
+    assert not saved and "备用截图区域" in page.feedback_label.text()
+    page.roi_x.setValue(.5)
+    page.save_button.click()
+    assert saved == [controller.config] and controller.config.map_roi.x_ratio == .5
+    assert page.feedback_label.property("state") == "success"
+
+    def disk_error(_):
+        raise OSError("只读")
+
+    monkeypatch.setattr(controller.store, "save", disk_error)
+    page.roi_x.setValue(.45)
+    page.save_button.click()
+    assert controller.config.map_roi.x_ratio == .5 and "只读" in page.feedback_label.text()
+    monkeypatch.setattr(module, "is_war_thunder_foreground", lambda: False)
+    monkeypatch.setattr(controller.overlay, "show_message", lambda *_: None)
+    page.calibrate_button.click()
+    assert "切到游戏" in page.feedback_label.text()
+    assert page.feedback_label.property("state") == "error"
+
+
 def test_focus_loss_cancels_scheduled_work_and_forgets_baseline(controller, monkeypatch):
     ticks = {}
     monkeypatch.setattr(module, "QTimer", SimpleNamespace(singleShot=lambda ms, cb: ticks.update({ms: cb})))

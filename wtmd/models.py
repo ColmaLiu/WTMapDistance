@@ -114,8 +114,12 @@ def distance_from_pixels(
     return hypot(marker_xy[0] - player_xy[0], marker_xy[1] - player_xy[1]) * meters_per_pixel
 
 
-def format_distance(distance_m: float) -> str:
+def distance_display_parts(distance_m: float) -> tuple[str, str]:
     if distance_m < 1000:
-        rounded = round(distance_m)
-        return f"标记距离 {rounded} m"
-    return f"标记距离 {distance_m / 1000.0:.2f} km"
+        return str(round(distance_m)), "m"
+    return f"{distance_m / 1000.0:.2f}", "km"
+
+
+def format_distance(distance_m: float) -> str:
+    value, unit = distance_display_parts(distance_m)
+    return f"标记距离 {value} {unit}"
