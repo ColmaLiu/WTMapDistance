@@ -33,4 +33,6 @@
 
 构建产物在 `dist/native/`，可直接解压分发的 ZIP 为 `dist/WTMapRecorderNative-Windows-x64.zip`。测试使用合成图像和临时回环 HTTP 服务验证录像写盘和 8111 数据。真实显卡与游戏显示模式请用 `check-capture.cmd` 核对。
 
-Python 实现保留在 `wtmd/` 和 `dev/recorder` 分支，可用安装了 `requirements.txt` 的 Python 环境运行 `python -m wtmd.recorder` 进行对照。授权条款见 [LICENSE](LICENSE)。
+要在 Windows 桌面上验证前台录制和切出游戏的行为，可在装有 Pillow 的 Python 3 环境中运行 `python tests/native/live_check.py dist/native/WTMapRecorderNative.exe`。脚本会打开两个测试窗口并核对实际录下的画面。
+
+旧版 Python 采集器见 [dev/recorder 分支](https://github.com/ColmaLiu/WTMapDistance/tree/dev/recorder)。授权条款见 [LICENSE](LICENSE)。
