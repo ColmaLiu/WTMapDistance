@@ -19,9 +19,11 @@ from PIL import Image, ImageDraw
 
 from .cli import configure_console
 from .capture_quality import FrameStats, StaticSequence
+from .full_replay import FullFrameReplay
 from .game_map import load_recorded_map
 from .map_registration import MapRegistrar
 from .measurement import LIVE_POST_DELAYS_MS, best_marker_frame, measure_marker, select_marker_frame
+from .minimap_locator import MiniMapLocator
 from .models import AppConfig
 from .replay_io import event_file, read_json_object, read_rgb_frame
 
@@ -92,7 +94,8 @@ def match_live_frames(offsets: dict[str, float]) -> dict[int, str | None]:
     return {delay: states[best_mask][1].get(delay) for delay in LIVE_POST_DELAYS_MS}
 
 
-def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None) -> dict:
+def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None,
+                  full_frames: bool = False, locator=None) -> dict:
     if mode not in ("live", "all"):
         raise ValueError("回放模式需要为 live 或 all")
     trace = read_json_object(event_file(folder, "trace.json"))
@@ -102,9 +105,9 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None) 
     if status not in ("complete", "partial"):
         raise ValueError(f"未知的采集状态 {status!r}")
     context, files = trace.get("context"), trace.get("files")
-    if not isinstance(context, dict) or not isinstance(context.get("config"), dict):
+    if not isinstance(context, dict) or (not full_frames and not isinstance(context.get("config"), dict)):
         raise ValueError("缺少采集时的 context.config")
-    config = AppConfig.from_dict(context["config"])
+    config = AppConfig() if full_frames else AppConfig.from_dict(context["config"])
     if not isinstance(files, dict):
         raise ValueError("缺少 files 对象")
     offsets = {}
@@ -118,9 +121,10 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None) 
         raise ValueError("baseline 并非最后一张按键前截图")
     keys = sorted(files, key=offsets.get)
     post = {key: files[key] for key in keys if key.startswith("after-")}
-    shapes = [files[key].get("shape") for key in keys]
-    if any(shape != shapes[0] for shape in shapes):
-        raise ValueError("同一事件中截图区域尺寸变化，无法比较像素")
+    if not full_frames:
+        shapes = [files[key].get("shape") for key in keys]
+        if any(shape != shapes[0] for shape in shapes):
+            raise ValueError("同一事件中截图区域尺寸变化，无法比较像素")
     report = {
         "session": trace.get("session_id"), "recorded_status": status, "mode": mode,
         "started_at": trace.get("started_at"),
@@ -129,7 +133,7 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None) 
         "measurement": None, "evaluation": None, "live_slots": {},
     }
     client = trace.get("client_context")
-    if client is not None:
+    if not full_frames and client is not None:
         if (not isinstance(client, dict) or client.get("path") != "context.png"
                 or client.get("frame") not in post or client.get("offset_ms") != offsets[client["frame"]]):
             raise ValueError("整窗截图与小地图帧记录不一致")
@@ -137,36 +141,44 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None) 
             if full.format != "PNG" or full.mode != "RGB" or client.get("shape") != [full.height, full.width, 3]:
                 raise ValueError("整窗截图的尺寸或格式与记录不一致")
         report["client_context"] = client
+    manifest = trace.get("full_frames", {})
     if "full_frames" in trace:
-        full_frames = trace["full_frames"]
-        if not isinstance(full_frames, dict):
+        if not isinstance(manifest, dict):
             raise ValueError("整窗画面序列记录格式错误")
         full_dir = event_file(folder, "full")
-        for key, entry in full_frames.items():
+        for key, entry in manifest.items():
             if (key not in files or not isinstance(entry, dict) or entry.get("path") != f"full/{key}.jpg"
                     or entry.get("offset_ms") != offsets[key]):
                 raise ValueError("整窗画面序列与小地图帧记录不一致")
-            with Image.open(event_file(full_dir, f"{key}.jpg")) as full:
-                if full.format != "JPEG":
-                    raise ValueError("整窗画面序列的图片格式错误")
-        report["full_frames"] = full_frames
+            if not full_frames:  # The whole-window reader decodes the JPEG below.
+                with Image.open(event_file(full_dir, f"{key}.jpg")) as full:
+                    if full.format != "JPEG":
+                        raise ValueError("整窗画面序列的图片格式错误")
+        report["full_frames"] = manifest
     if status == "complete":
-        if context.get("image_mode") == "context" and client is None:
+        if not full_frames and context.get("image_mode") == "context" and client is None:
             raise ValueError("单张整窗模式缺少 context.png 记录")
         if context.get("image_mode") == "full" and set(trace.get("full_frames", {})) != set(files):
             raise ValueError("完整游戏画面序列与小地图的帧集合不一致")
 
+    source = None
+    if full_frames:
+        source = FullFrameReplay(folder, manifest, locator if locator is not None else MiniMapLocator())
+        report["input_source"] = "full_client_jpeg"
+        report["localization"] = source.frames
     stats = FrameStats()
 
     def usable(key):
-        image = read_rgb_frame(folder, key, files[key])
+        image = source.read(key, files[key]) if source else read_rgb_frame(folder, key, files[key])
+        if image is None:
+            return None
         if stats.add(key, image):
             report["black_frames"].append(key)
             return None
         return image
 
-    # Validate even unused pre-roll PNGs. Keep only the baseline and one post
-    # image in memory during detection, then reopen the chosen frame for OCR.
+    # Validate pre-roll frames too. Retain only the baseline and one post
+    # image during detection, then reopen the selected frame for measurement.
     baseline = None
     for key in keys:
         if key not in post:
@@ -192,7 +204,13 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None) 
         by_key = {obs.key: obs.selected for obs in observations}
         report["frames"] = [asdict(obs) for obs in observations]
         report["outcome"] = "no_marker" if by_key else "no_post"
-    slots = match_live_frames({key: offsets[key] for key in post if key not in report["black_frames"]})
+    if source:
+        # The live hotkey captures three frames before attempting localization.
+        # If its nearest recorded counterpart is unusable, that slot stays empty.
+        slots = match_live_frames({key: offsets[key] for key in post})
+        slots = {delay: key if key in by_key else None for delay, key in slots.items()}
+    else:
+        slots = match_live_frames({key: offsets[key] for key in post if key not in report["black_frames"]})
     report["live_slots"] = {str(delay): key for delay, key in slots.items()}
     if observations:
         if mode == "live":
@@ -209,8 +227,15 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None) 
             return report["measurement"]
         entry = post[key]
         snap = entry.get("telemetry")
-        return measure_marker(read_rgb_frame(folder, key, entry), marker, config, telemetry=snap,
-                              map_rgb=load_recorded_map(folder, snap), registration_cache=registration_cache)
+        image = source.read(key, entry) if source else read_rgb_frame(folder, key, entry)
+        result = measure_marker(image, marker, config, telemetry=snap, map_rgb=load_recorded_map(folder, snap),
+                                registration_cache=registration_cache)
+        if source:
+            x, y, _, _ = source.frames[key]["crop_xywh"]
+            for name in ("player", "marker"):
+                point = result.get(name + "_xy")
+                result[name + "_client_xy"] = [x + point[0], y + point[1]] if point is not None else None
+        return result
 
     if report["selected_frame"] is not None:
         result = report["measurement"] = measure_frame(report["selected_frame"])
@@ -221,16 +246,17 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None) 
     quality = report["image_quality"] = stats.report()
     # New traces record cross-event evidence. Recompute the digest first so
     # replaced PNGs cannot inherit a stale warning from the trace.
-    recorded_quality = trace.get("image_quality") or {}
+    recorded_quality = {} if full_frames else trace.get("image_quality") or {}
     if (quality["static_roi_sha256"] and recorded_quality.get("static_roi_sha256") == quality["static_roi_sha256"]
             and recorded_quality.get("repeated_across_events") is True):
         quality["repeated_across_events"] = True
-    timing_ok = status == "complete" or (quality["repeated_across_events"] and trace.get("capture_status") == "complete")
+    timing_ok = (status == "complete" or
+                 ((full_frames or quality["repeated_across_events"]) and trace.get("capture_status") == "complete"))
     report["eligible"] = (timing_ok and baseline is not None and bool(by_key)
                           and not report["black_frames"] and (mode == "all" or all(slots.values())))
     report["gameplay_verified"] = False
-    label_path = event_file(folder, "labels.json")
-    if label_path.is_file():
+    label_path = None if full_frames else event_file(folder, "labels.json")
+    if label_path is not None and label_path.is_file():
         label = read_json_object(label_path)
         if type(label.get("gameplay_verified", False)) is not bool:
             raise ValueError("gameplay_verified 必须为布尔值")
@@ -299,7 +325,7 @@ def summarize(events: list[dict]) -> dict:
             "reference_frame_errors": errors}
 
 
-def analyze_path(root: Path, mode: str = "live") -> dict:
+def analyze_path(root: Path, mode: str = "live", *, full_frames: bool = False) -> dict:
     if not root.is_dir():
         raise ValueError(f"目录不存在: {root}")
     if (root / "trace.json").is_file():
@@ -312,9 +338,11 @@ def analyze_path(root: Path, mode: str = "live") -> dict:
         raise ValueError("目录内没有采集事件")
     events = []
     registrar = MapRegistrar()
+    locator = MiniMapLocator() if full_frames else None
     for folder in folders:
         try:
-            event = analyze_event(folder, mode, registration_cache=registrar)
+            event = analyze_event(folder, mode, registration_cache=registrar,
+                                  full_frames=full_frames, locator=locator)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, cv2.error,
                 Image.DecompressionBombError) as exc:
             event = {"error": str(exc), "eligible": False}
@@ -336,7 +364,13 @@ def write_contact_sheet(folder: Path, report: dict, path: Path):
     draw = ImageDraw.Draw(sheet)
     for i, key in enumerate(keys):
         x, y = (i % columns) * width, (i // columns) * height
-        with Image.open(event_file(folder, f"{key}.png")) as frame:
+        if report.get("input_source") == "full_client_jpeg":
+            if key not in report.get("full_frames", {}):
+                continue
+            frame_path = event_file(event_file(folder, "full"), f"{key}.jpg")
+        else:
+            frame_path = event_file(folder, f"{key}.png")
+        with Image.open(frame_path) as frame:
             frame.thumbnail((width - 8, height - 25), Image.Resampling.LANCZOS)
             sheet.paste(frame, (x + 4, y + 21))
         draw.text((x + 4, y + 4), f"{key}   {report['timing_ms'][key]:+.1f} ms", fill="white")
@@ -349,11 +383,13 @@ def main(argv=None) -> int:
     parser.add_argument("folder", type=Path, help="单个事件、单次采集或整个数据集目录")
     parser.add_argument("--mode", choices=("live", "all"), default="live",
                         help="默认按实时界面的 120/220/350 ms 取帧；all 使用录制全窗口")
+    parser.add_argument("--full-frames", action="store_true",
+                        help="从 full/ 内的完整游戏截图与对应 8111 底图重新定位小地图并自动测距")
     parser.add_argument("--report", type=Path, help="保存完整 UTF-8 JSON 到一个新文件，终端只显示汇总")
     parser.add_argument("--sheet", type=Path, help="为单个事件生成按时间排列的 PNG 总览，保留原图")
     args = parser.parse_args(argv)
     try:
-        result = analyze_path(args.folder, args.mode)
+        result = analyze_path(args.folder, args.mode, full_frames=args.full_frames)
         if args.sheet:
             if not (args.folder / "trace.json").is_file() or result["summary"]["invalid"]:
                 raise ValueError("--sheet 需要一个可读取的单独事件目录")

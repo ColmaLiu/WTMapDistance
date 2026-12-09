@@ -23,22 +23,22 @@ class MapRegistration:
         return world_size_m[0] / self.size_px[0], world_size_m[1] / self.size_px[1]
 
 
-def _gray_preview(rgb: np.ndarray) -> np.ndarray:
+def _gray_preview(rgb: np.ndarray, max_dimension: int = 704) -> np.ndarray:
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    factor = 704 / max(gray.shape)
+    factor = max_dimension / max(gray.shape)
     if factor < 1:
         gray = cv2.resize(gray, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
     return gray
 
 
-def _fit(base_points, hud_points, base_shape, hud_shape, original_shape):
+def _fit(base_points, hud_points, base_shape, hud_shape, original_shape, *, full_window=False):
     # First fit a full affine transform: rotation, reflection and shear must
     # not silently become an accepted north-up projection.
     affine, mask = cv2.estimateAffine2D(base_points, hud_points, ransacReprojThreshold=2.0)
     if affine is None:
         return None
     support = mask.ravel().astype(bool)
-    if support.sum() < max(16, 0.45 * len(support)):
+    if support.sum() < max(16, (0.25 if full_window else 0.45) * len(support)):
         return None
     base = base_points[support]
     hud = hud_points[support]
@@ -46,7 +46,14 @@ def _fit(base_points, hud_points, base_shape, hud_shape, original_shape):
             or abs(affine[0, 1]) > 0.012 * affine[1, 1]
             or abs(affine[1, 0]) > 0.012 * affine[0, 0]):
         return None
-    if cv2.contourArea(cv2.convexHull(hud)) < 0.14 * np.prod(hud_shape):
+    # A minimap can occupy a tiny part of the whole game window. Screen
+    # discovery checks the coverage within the matched patch itself and
+    # separately verifies visible terrain along each edge of the viewport.
+    span = np.ptp(hud, axis=0)
+    area = cv2.contourArea(cv2.convexHull(hud))
+    if full_window and (min(span) < 28 or area < 0.3 * np.prod(span)):
+        return None
+    if not full_window and area < 0.14 * np.prod(hud_shape):
         return None
 
     # Fit independently along both axes after rejecting inconsistent matches.

@@ -14,11 +14,36 @@ MARKER_MATCH_RADIUS_PX = 3.0
 MIN_MARKER_SCORE = 3.0
 
 
-def yellow_mask(rgb: np.ndarray) -> np.ndarray:
+def _restore_marker_rings(hsv: np.ndarray, strong: np.ndarray) -> None:
+    # JPEG chroma subsampling can mute an entire section of a one-pixel ring.
+    # Restore soft yellow only for a round outline enclosing an exclamation
+    # stroke and dot, with clear space on both sides of that stroke.
+    soft = cv2.inRange(hsv, (16, 90, 115), (44, 255, 255))
+    contours, _ = cv2.findContours(soft, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    scale = max(strong.shape[1] / 479.0, 0.5)
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if (not 8 * scale <= min(w, h) <= max(w, h) <= 48 * scale
+                or not 0.73 <= w / h <= 1.35 or cv2.contourArea(contour) < 0.55 * w * h):
+            continue
+        seed = strong[y:y+h, x:x+w]
+        if not np.any(seed):
+            continue
+        patch = soft[y:y+h, x:x+w]
+        glyph = cv2.resize(patch, (25, 25), interpolation=cv2.INTER_AREA)
+        stroke, dot = glyph[7:14, 11:14], glyph[15:18, 10:15]
+        left, right = glyph[7:17, 5:9], glyph[7:17, 16:20]
+        if stroke.mean() >= 120 and dot.mean() >= 45 and max(left.mean(), right.mean()) <= 65:
+            cv2.bitwise_or(seed, patch, dst=seed)
+
+
+def yellow_mask(rgb: np.ndarray, *, include_marker_edges: bool = True) -> np.ndarray:
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
     lower = np.array(YELLOW_HSV_LOWER, dtype=np.uint8)
     upper = np.array(YELLOW_HSV_UPPER, dtype=np.uint8)
     mask = cv2.inRange(hsv, lower, upper)
+    if include_marker_edges:
+        _restore_marker_rings(hsv, mask)
     kernel = np.ones((2, 2), np.uint8)
     # Opposite anchors keep an even-sized closing kernel from translating
     # every reported HUD point one pixel to the right and down.
@@ -103,7 +128,7 @@ def _bright_player_core(rgb, yellow, scale, exclude):
 
 
 def detect_player_arrow(rgb: np.ndarray, exclude: MarkerCandidate | None = None) -> tuple[float, float] | None:
-    mask = yellow_mask(rgb)
+    mask = yellow_mask(rgb, include_marker_edges=False)
     scale = max(rgb.shape[1] / 479.0, 0.5)
     player = _bright_player_core(rgb, mask, scale, exclude)
     if player is not None:

@@ -52,13 +52,18 @@ def test_framed_window_crops_relative_to_client_in_physical_pixels(monkeypatch):
     assert np.array_equal(sample.rgb, sample.client_rgb[6:30, 3:21])
     assert not np.shares_memory(sample.rgb, sample.client_rgb)
     assert game.grab(t).client_rgb is None
+    game.full_client = True
+    full_sample = game.grab(t)
+    assert full_sample.start == full_sample.end == sample.start
+    assert np.array_equal(full_sample.rgb, sample.client_rgb)
     with pytest.raises(Unavailable):
         game._client_image(bgra[:-1], t)
 
 
 @pytest.mark.skipif(os.name != "nt" or os.getenv("WTMD_TEST_WGC") != "1",
                     reason="requires an interactive Windows desktop and D3D11")
-def test_native_wgc_tracks_a_changing_direct3d_window(monkeypatch):
+@pytest.mark.parametrize("full_client", [False, True])
+def test_native_wgc_tracks_a_changing_direct3d_window(monkeypatch, full_client):
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QColor, QGuiApplication
     from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
@@ -76,9 +81,10 @@ def test_native_wgc_tracks_a_changing_direct3d_window(monkeypatch):
     rect, origin = wintypes.RECT(), wintypes.POINT()
     assert api.rect(hwnd, ctypes.byref(rect)) and api.origin(hwnd, ctypes.byref(origin))
     dpr = window.devicePixelRatio()
+    region = (0, 0, 0, 0) if full_client else (48, 30, 60, 40)
     t = Target((hwnd, os.getpid()), (origin.x, origin.y, rect.right, rect.bottom),
-               (48, 30, 60, 40), (rect.right, rect.bottom), dpr)
-    game = GameScreen(AppConfig(), api)
+               region, (rect.right, rect.bottom), dpr)
+    game = GameScreen(AppConfig(), api, full_client=full_client)
     # The fixture passes only this process's freshly created window handle.
     monkeypatch.setattr(game, "target", lambda: t)
     stamps = []
@@ -97,9 +103,16 @@ def test_native_wgc_tracks_a_changing_direct3d_window(monkeypatch):
                 try:
                     sample = game.grab(t, include_client=True)
                 except NoNewFrame:
+                    # Live captures are timer driven. Let the render thread
+                    # present before polling the nonblocking full-client path.
+                    sleep(.016)
                     continue
-                x, y, w, h = t.roi_px
-                assert np.array_equal(sample.rgb, sample.client_rgb[y:y+h, x:x+w])
+                if full_client:
+                    assert sample.rgb.shape == (rect.bottom, rect.right, 3)
+                else:
+                    x, y, w, h = t.roi_px
+                    assert np.array_equal(sample.rgb, sample.client_rgb[y:y+h, x:x+w])
+                h, w = sample.rgb.shape[:2]
                 center = sample.rgb[h//2, w//2].astype(int)
                 latest = center.tolist()
                 if np.max(np.abs(center - color)) <= 4:

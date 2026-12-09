@@ -54,6 +54,26 @@ def test_marker_morphology_preserves_center():
     assert (marker.x, marker.y) == pytest.approx((130, 211))
 
 
+@pytest.mark.parametrize("size,radius", [(360, 10), (480, 13)])
+def test_compressed_muted_marker_requires_inner_exclamation(size, radius):
+    image = np.full((size, size, 3), 50, dtype=np.uint8)
+    muted_yellow, yellow = (177, 163, 78), (245, 223, 15)
+    for x in (90, 210):
+        cv2.circle(image, (x, 110), radius, muted_yellow, 2, cv2.LINE_AA)
+    cv2.line(image, (90, 110 - round(0.45 * radius)), (90, 111), yellow, 2, cv2.LINE_AA)
+    cv2.circle(image, (90, 110 + round(0.4 * radius)), 1, yellow, -1)
+    cv2.circle(image, (210, 110 - radius), 1, yellow, -1)  # Plain ring with a bright edge.
+    bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+    ok, encoded = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 91])
+    assert ok
+    decoded = cv2.cvtColor(cv2.imdecode(encoded, cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+    candidates = detect_marker_candidates(decoded)
+    assert len(candidates) == 1
+    marker = select_new_marker([], candidates)
+    assert marker is not None
+    assert (marker.x, marker.y) == pytest.approx((90, 110), abs=0.75)
+
+
 def test_player_light_core_preferred_over_yellow_distractor():
     image = np.full((480, 479, 3), 128, dtype=np.uint8)
     yellow = (255, 220, 0)

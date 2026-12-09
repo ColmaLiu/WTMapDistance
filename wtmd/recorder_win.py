@@ -100,8 +100,9 @@ class Target:
 
 
 class GameScreen:
-    def __init__(self, config: AppConfig, api: WindowAPI):
+    def __init__(self, config: AppConfig, api: WindowAPI, *, full_client=False):
         self.config, self.api = config, api
+        self.full_client = full_client
         self._frames = None
         self._active_target = None
 
@@ -130,13 +131,23 @@ class GameScreen:
         if not (monitor and api.info(monitor, C.byref(mon))
                 and api.rect(hwnd, C.byref(client)) and api.origin(hwnd, C.byref(origin))):
             raise Unavailable("无法核实游戏窗口范围")
-        screen = self.screen()
-        geo, dpr = screen.geometry(), screen.devicePixelRatio()
         m = mon.area
         width, height = m.right - m.left, m.bottom - m.top
+        client_px = (origin.x, origin.y, client.right, client.bottom)
+        if client.right <= 0 or client.bottom <= 0:
+            raise Unavailable("游戏客户区没有可用画面")
+        try:
+            screen = self.screen()
+        except Unavailable:
+            if self.full_client:
+                return Target(identity, client_px, (0, 0, 0, 0), (width, height), 1.)
+            raise
+        geo, dpr = screen.geometry(), screen.devicePixelRatio()
         # On Windows Qt scales screen sizes, but keeps their native desktop origins.
         if ((geo.x(), geo.y()) != (m.left, m.top) or
                 abs(geo.width() * dpr - width) > 2 or abs(geo.height() * dpr - height) > 2):
+            if self.full_client:
+                return Target(identity, client_px, (0, 0, 0, 0), (width, height), 1.)
             raise Unavailable("游戏与设置的屏幕不一致，请核对 --screen")
         # Ratios use the same screen-space convention as the overlay. Convert
         # to client-relative DIPs since Qt's grabWindow takes logical pixels.
@@ -146,18 +157,19 @@ class GameScreen:
         if (w < 1 or h < 1 or min(x, y) < 0 or
                 _native_px(x, dpr) + _native_px(w, dpr) > client.right or
                 _native_px(y, dpr) + _native_px(h, dpr) > client.bottom):
-            raise Unavailable("配置的小地图区域超出游戏客户区，请核对 --roi 或使用无边框窗口")
-        if w * h * dpr**2 > 2_100_000:
+            if not self.full_client:
+                raise Unavailable("配置的小地图区域超出游戏客户区，请核对 --roi 或使用无边框窗口")
+            x = y = w = h = 0
+        if not self.full_client and w * h * dpr**2 > 2_100_000:
             raise Unavailable("小地图选区超过 210 万像素，请缩小 --roi")
-        return Target(identity, (origin.x, origin.y, client.right, client.bottom),
-                      (x, y, w, h), (width, height), dpr)
+        return Target(identity, client_px, (x, y, w, h), (width, height), dpr)
 
     def _read(self, target):
         if self._active_target != target:
             self.close()
             self._frames = WindowFrames(target.identity[0])
             self._active_target = target
-        return self._frames.next()
+        return self._frames.next(timeout=0) if self.full_client else self._frames.next()
 
     def _client_image(self, frame, target):
         cx, cy, cw, ch = target.client
@@ -188,6 +200,8 @@ class GameScreen:
         if self.target() != target:
             raise Unavailable("截图期间游戏窗口发生变化")
         client = self._client_image(frame, target)
+        if self.full_client:
+            return Sample(observed, observed, cv2.cvtColor(client, cv2.COLOR_BGRA2RGB))
         x, y, w, h = target.roi_px
         roi = cv2.cvtColor(client[y:y+h, x:x+w], cv2.COLOR_BGRA2RGB)
         sample = Sample(observed, observed, roi)

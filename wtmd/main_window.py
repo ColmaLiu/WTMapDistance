@@ -114,6 +114,7 @@ class MainWindow(QMainWindow):
         status_grid = QGridLayout(status_box)
         self.monitoring_status = QLabel("已停止")
         self.scale_status = QLabel("等待测距")
+        self.region_status = QLabel("等待游戏画面")
         self.detection_status = QLabel("等待小队标记")
         status_grid.addWidget(QLabel("监听"), 0, 0)
         status_grid.addWidget(self.monitoring_status, 0, 1)
@@ -121,6 +122,8 @@ class MainWindow(QMainWindow):
         status_grid.addWidget(self.detection_status, 0, 3)
         status_grid.addWidget(QLabel("地图尺度"), 1, 0)
         status_grid.addWidget(self.scale_status, 1, 1, 1, 3)
+        status_grid.addWidget(QLabel("小地图定位"), 2, 0)
+        status_grid.addWidget(self.region_status, 2, 1, 1, 3)
         root.addWidget(status_box)
 
         settings_box = QGroupBox("地图与比例尺设置")
@@ -159,7 +162,8 @@ class MainWindow(QMainWindow):
         settings.addRow("调试", self.debug_enabled)
         root.addWidget(settings_box)
 
-        roi_box = QGroupBox("小地图区域（屏幕比例）")
+        roi_box = QGroupBox("自动定位失败时使用的小地图区域（屏幕比例）")
+        roi_box.setToolTip("平时在完整游戏画面中寻找 8111 地图纹理，无需填写小地图区域。")
         roi_grid = QGridLayout(roi_box)
         self.roi_x = self._ratio_spin()
         self.roi_y = self._ratio_spin()

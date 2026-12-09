@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from time import monotonic
 
 from pynput import keyboard
 from PySide6.QtCore import QObject, Signal
@@ -113,7 +114,7 @@ def validate_hotkey(hotkey: str) -> bool:
 
 
 class HotkeyListener(QObject):
-    activated = Signal()
+    activated = Signal(float)
     failed = Signal(str)
 
     def __init__(self, hotkey: str = "<ctrl>+v") -> None:
@@ -124,7 +125,7 @@ class HotkeyListener(QObject):
     def start(self) -> None:
         self.stop()
         try:
-            self._listener = keyboard.GlobalHotKeys({self.hotkey: self.activated.emit})
+            self._listener = keyboard.GlobalHotKeys({self.hotkey: lambda: self.activated.emit(monotonic())})
             self._listener.start()
         except (ValueError, OSError) as exc:
             self._listener = None

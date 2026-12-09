@@ -168,6 +168,9 @@ def test_game_client_bounds_and_monitor_dpi(monkeypatch, x0, client_x, client_w,
     else:
         with pytest.raises(Unavailable):
             game.target()
+        game.full_client = True
+        target = game.target()
+        assert target.client == (client_x, 0, client_w, 1200) and target.roi_px == (0, 0, 0, 0)
 
 
 def test_cli_capture_to_disk_with_synthetic_source(monkeypatch, tmp_path, capsys):
