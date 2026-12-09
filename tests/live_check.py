@@ -1,8 +1,10 @@
 """Opt-in Windows foreground test. Temporarily opens two solid-color test windows."""
 import argparse
+import _winapi
 import ctypes
 from ctypes import wintypes as W
 import json
+import msvcrt
 import os
 from pathlib import Path
 import shutil
@@ -77,21 +79,21 @@ def press_f24(hwnd):
         key(0x87, 0, 2, 0)
 
 
-def inspect_event(folder):
-    traces = list(folder.glob("*/event-*/trace.json"))
-    if len(traces) != 1:
-        raise AssertionError(f"Expected one real foreground key event, observed {len(traces)}.")
-    trace = json.loads(traces[0].read_text("utf-8-sig"))
-    assert trace["status"] == "complete" and trace["schema_version"] == 2, trace["message"]
+def inspect_event(path, telemetry, switched=False):
+    trace = json.loads(path.read_text("utf-8-sig"))
+    assert trace["schema_version"] == 2 and (switched or trace["status"] == "complete"), trace["message"]
     assert trace["context"]["capture"]["backend"] == "DXGI Desktop Duplication"
     assert trace["context"]["capture"]["client_px"][2:] == [480, 320]
+    assert trace["context"]["trigger_to_dispatch_ms"] >= 0 and trace["context"]["capture_status_at_dispatch"]
+    assert ("telemetry_at_trigger" in trace["context"]) == telemetry
     frames = trace["files"]
     centers, offsets = set(), []
-    imdir = traces[0].parent
+    assert "baseline" in frames, trace["message"]
+    imdir = path.parent
     def close_color(observed, reference):
         return max(abs(a-b) for a,b in zip(observed, reference)) < 14
     for entry in frames.values():
-        assert entry["shape"] == [320, 480, 3] and "telemetry" not in entry
+        assert entry["shape"] == [320, 480, 3] and ("telemetry" in entry) == telemetry
         offsets.append(entry["offset_ms"])
         with Image.open(imdir / entry["path"]) as raw:
             assert raw.format == "JPEG" and raw.size == (480,320)
@@ -105,13 +107,14 @@ def inspect_event(folder):
                         centers.add("red" if red else "blue")
                     else:
                         assert close_color(color, (34,184,98)), "Unexpected content at the client edges."
-    assert centers == {"red","blue"} and offsets == sorted(set(offsets))
-    assert min(offsets) < 0 < max(offsets)
+    assert offsets == sorted(set(offsets)) and min(offsets) < 0
+    if not switched:
+        assert centers == {"red","blue"} and max(offsets) > 0
     print(f"Live schema v2 capture: {len(frames)} different-presentation-time frames; "
           f"offsets {min(offsets)}..{max(offsets)} ms; 480x320 fixture colors verified.")
 
 
-def run(exe, folder):
+def run(exe, folder, log_read, log_write, block_output, telemetry):
     # Limit the game-name whitelist to our own fixture during the check.
     for game_name in ("aces.exe","aces64.exe"):
         listing = subprocess.check_output(["tasklist", "/fo", "csv", "/nh", "/fi",
@@ -129,33 +132,58 @@ def run(exe, folder):
     windows = []
     recorder = None
     try:
-        recorder = subprocess.Popen([str(exe), "--hotkey", "F24", "--no-telemetry", "--output", str(out)],
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        args = [str(exe), "--hotkey", "F24", "--output", str(out)]
+        if not telemetry:
+            args.append("--no-telemetry")
+        recorder = subprocess.Popen(args,
+                                    stdout=log_write, stderr=subprocess.STDOUT,
                                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
         wait_for(lambda: out.exists() and any(out.iterdir()), 5, "Recorder failed to start.")
+        output = bytearray()
+        def logged(message):
+            available = _winapi.PeekNamedPipe(msvcrt.get_osfhandle(log_read.fileno()), 0)[0]
+            if available:
+                output.extend(log_read.read(available))
+            return message.encode() in output
+        wait_for(lambda: logged("等待前台游戏窗口"), 5, "Recorder did not enter its capture loop.")
+        # A full console pipe deterministically stalls the next status write,
+        # just as selecting text in a classic console can do. Keep it full
+        # until both the events and the graceful shutdown have been verified.
+        if block_output:
+            log_write.write(bytes(4096))
         game = subprocess.Popen([str(game_app)])
         windows.append((game, "Recorder QA - simulated game"))
         game_hwnd = bring_forward(*windows[-1])
         time.sleep(2.3)  # Warm up the capture session and the pre-roll.
         press_f24(game_hwnd)
-        wait_for(lambda: list(out.glob("*/event-*/trace.json")), 5, "No event was published for the game key.")
+        first = wait_for(lambda: next(out.glob("*/event-000001/trace.json"), None), 5,
+                         "No event was published while the recorder was running.")
+        inspect_event(first, telemetry)
+        if not block_output:
+            wait_for(lambda: logged("event-000001  complete"), 2, "Missing live event confirmation.")
+        press_f24(game_hwnd)
         decoy = subprocess.Popen([str(decoy_app), "decoy"])
         windows.append((decoy, "Recorder QA - other application"))
         decoy_hwnd = bring_forward(*windows[-1], handoff=game_hwnd)
         time.sleep(.35)
         press_f24(decoy_hwnd)
-        time.sleep(1.2)
+        second = wait_for(lambda: next(out.glob("*/event-000002/trace.json"), None), 5,
+                          "No event was published for the mark just before the focus switch.")
+        inspect_event(second, telemetry, switched=True)
+        time.sleep(1)
         assert recorder.poll() is None
         recorder.send_signal(signal.CTRL_BREAK_EVENT)
         recorder.wait(5)
         assert recorder.returncode == 0
-        inspect_event(out)
-        print("Non-game F24 produced zero extra events; normal Ctrl+Break exit 0.")
+        assert len(list(out.glob("*/event-*/trace.json"))) == 2
+        print(f"Both events published before stop; blocked output={block_output}; non-game key ignored; exit 0.")
     finally:
         if recorder:
             if recorder.poll() is None:
                 recorder.kill()
-            log = recorder.communicate(timeout=5)[0].decode("utf-8", "replace")
+            recorder.wait(5)
+            log_write.close()
+            log = log_read.read().lstrip(b"\0").decode("utf-8", "replace")
             print(log.encode("ascii","backslashreplace").decode("ascii"))
         restore = previous and any(owns(foreground(),p) for p,_ in windows)
         for process, title in reversed(windows):
@@ -174,9 +202,14 @@ def run(exe, folder):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recorder", type=Path)
+    parser.add_argument("--block-output", action="store_true", help="Keep console output blocked during capture and exit.")
+    parser.add_argument("--telemetry", action="store_true", help="Keep default 8111 sampling enabled.")
     args = parser.parse_args()
     exe = args.recorder.resolve(strict=True)
     scratch = Path(__file__).resolve().parents[1] / "build" / "capture-check"
     scratch.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="foreground-", dir=scratch) as stage:
-        run(exe, Path(stage))
+    read, write = _winapi.CreatePipe(None, 4096)
+    with os.fdopen(msvcrt.open_osfhandle(read, os.O_RDONLY | os.O_BINARY), "rb", buffering=0) as log_read, \
+         os.fdopen(msvcrt.open_osfhandle(write, os.O_WRONLY | os.O_BINARY), "wb", buffering=0) as log_write, \
+         tempfile.TemporaryDirectory(prefix="foreground-", dir=scratch) as stage:
+        run(exe, Path(stage), log_read, log_write, args.block_output, args.telemetry)

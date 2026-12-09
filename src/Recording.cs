@@ -104,6 +104,7 @@ namespace WTMapRecorder
     {
         public const double Interval = .08, Before = .36, After = .72;
         readonly string runDirectory, version;
+        readonly Action<string> report;
         readonly Queue<RecordedFrame> history = new Queue<RecordedFrame>(8);
         readonly BlockingCollection<MarkerEvent> writes = new BlockingCollection<MarkerEvent>(2);
         readonly Task writer;
@@ -113,10 +114,11 @@ namespace WTMapRecorder
         double firstStaticTime;
         public int Count { get; private set; }
 
-        public EventRecorder(string runDirectory, string version)
+        public EventRecorder(string runDirectory, string version, Action<string> report = null)
         {
             this.runDirectory = Path.GetFullPath(runDirectory);
             this.version = version;
+            this.report = report ?? Console.WriteLine;
             Directory.CreateDirectory(this.runDirectory);
             writer = Task.Factory.StartNew(WriteQueued, CancellationToken.None,
                                             TaskCreationOptions.LongRunning, TaskScheduler.Default);
@@ -268,7 +270,7 @@ namespace WTMapRecorder
                     Thread.Sleep(50 << attempt);
                 }
             }
-            Console.WriteLine("{0}  {1}  {2}  ({3} JPG)", name, status, message, files.Count);
+            report(String.Format("{0}  {1}  {2}  ({3} JPG)", name, status, message, files.Count));
         }
     }
 }

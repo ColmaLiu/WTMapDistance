@@ -12,8 +12,7 @@ namespace WTMapRecorder
     {
         internal double At;
         internal DateTime Utc;
-        internal IntPtr Window;
-        internal uint Pid;
+        internal GameTarget Target;
     }
 
     internal sealed class Binding : IDisposable
@@ -76,6 +75,7 @@ namespace WTMapRecorder
         }
         private void Poll()
         {
+            Desktop.SetThreadDpiAwarenessContext(new IntPtr(-4));
             bool held = Down();
             while (!stop.WaitOne(4)) {
                 bool down = Down();
@@ -85,21 +85,28 @@ namespace WTMapRecorder
                     GameTarget game = Desktop.ForegroundGame();
                     if (game != null) {
                         if (marks.Count >= 64) { overflow=true; return; }
-                        marks.Enqueue(new Mark {At=at,Utc=utc,Window=game.Window,Pid=game.ProcessId});
+                        marks.Enqueue(new Mark {At=at,Utc=utc,Target=game});
                     }
                 }
                 held = down;
             }
         }
-        internal bool TryTake(out Mark mark)
+        internal bool TryTake(out Mark mark, GameTarget onlyFrom)
         {
             if (overflow) throw new IOException("点标队列已满，采集已停止");
+            // The sampling thread is the only consumer. Leave marks for the new
+            // foreground window in the queue until its capture history is active.
+            if (onlyFrom != null && (!marks.TryPeek(out mark) || !onlyFrom.Same(mark.Target))) return false;
             return marks.TryDequeue(out mark);
+        }
+        internal void StopPolling()
+        {
+            stop.Set();
+            if (thread != null) { thread.Join(); thread = null; }
         }
         public void Dispose()
         {
-            stop.Set();
-            if (thread != null) thread.Join();
+            StopPolling();
             stop.Dispose();
         }
     }

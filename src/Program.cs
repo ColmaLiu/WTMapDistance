@@ -40,35 +40,45 @@ namespace WTMapRecorder
     internal sealed class Source : IDisposable
     {
         internal DesktopReader Reader;
+        internal GameTarget Target { get; private set; }
         internal int Generation { get; private set; }
         internal string Status { get; private set; }
-        private double retryAt;
+        private double retryAt, lastFrame;
         internal bool Read(out double stamp)
         {
             stamp = 0;
             GameTarget current = Desktop.ForegroundGame();
-            if (Reader != null && !Reader.Target.Same(current)) Dispose();
+            if (Target == null ? current != null : !Target.Same(current)) {
+                Dispose();
+                Target = current;
+                Generation++;
+                retryAt = lastFrame = 0;
+            }
             if (current == null) { Status = "等待前台游戏窗口"; return false; }
             if (Desktop.Now() < retryAt) return false;
             try {
-                if (Reader == null) { Reader = new DesktopReader(current); Generation++; }
-                Status = "正在采样";
-                return Reader.TryRead(out stamp);
+                if (Reader == null) Reader = new DesktopReader(current);
+                bool got = Reader.TryRead(out stamp);
+                if (got) lastFrame = stamp;
+                Status = lastFrame == 0 ? "已识别游戏，等待第一张 DXGI 画面" :
+                    Desktop.Now() - lastFrame > 1 ? "超过 1 秒未收到新的 DXGI 画面" : "正在采样";
+                return got;
             } catch (COMException ex) { Status = ex.Message; }
               catch (InvalidOperationException ex) { Status = ex.Message; }
-            Dispose();
+            if (Reader != null) { Dispose(); Generation++; }
+            lastFrame = 0;
             retryAt = Desktop.Now() + .5;
             return false;
         }
         public void Dispose()
         {
-            if (Reader != null) { Reader.Dispose(); Reader = null; Generation++; }
+            if (Reader != null) { Reader.Dispose(); Reader = null; }
         }
     }
 
     internal static class Program
     {
-        internal const string Version = "0.6.0";
+        internal const string Version = "0.6.1";
         private static readonly ManualResetEvent Stop = new ManualResetEvent(false);
         internal static int Main(string[] args)
         {
@@ -87,66 +97,77 @@ namespace WTMapRecorder
                     Guid.NewGuid().ToString("N").Substring(0,8);
                 string dir = Path.GetFullPath(Path.Combine(options.Output, batch));
                 Directory.CreateDirectory(dir);
-                Console.WriteLine("WTMapRecorder " + Version + "   DXGI 桌面复制\n输出目录  " + dir);
+                using (var console = new RecorderConsole())
                 using (var source = new Source()) {
-                    return options.Check ? Check(source,dir) : Record(source,dir,options);
+                    console.Log("WTMapRecorder " + Version + "   DXGI 桌面复制\n输出目录  " + dir);
+                    return options.Check ? Check(source,dir,console) : Record(source,dir,options,console);
                 }
             } catch (Exception e) { Console.Error.WriteLine("采集失败  " + e.Message); return 2; }
         }
 
-        private static void Marks(Binding binding, Source source, EventRecorder writer, Telemetry map)
+        private static void Marks(Binding binding, EventRecorder writer, Telemetry map,
+                                  GameTarget target, string status, bool matchingOnly = false)
         {
             Mark mark;
-            while (binding.TryTake(out mark)) {
+            while (binding.TryTake(out mark, matchingOnly ? target : null)) {
                 var context = new Dictionary<string, object> {
                     {"image_mode","full"}, {"config",new Dictionary<string,object>{{"hotkey",binding.Text}}},
-                    {"timing_ms", new Dictionary<string,object>{{"interval",80},{"pre",360},{"post",720}}}
+                    {"timing_ms", new Dictionary<string,object>{{"interval",80},{"pre",360},{"post",720}}},
+                    {"capture_status_at_dispatch",status},
+                    {"trigger_to_dispatch_ms",Math.Round((Desktop.Now()-mark.At)*1000)}
                 };
-                var target = source.Reader == null ? null : source.Reader.Target;
-                if (target == null || target.Window != mark.Window || target.ProcessId != mark.Pid) {
+                if (map != null) context["telemetry_at_trigger"] = map.Snapshot(mark.At);
+                if (!mark.Target.Same(target)) {
                     writer.Reset("game_window_changed");
                     writer.Mark(mark.At,mark.Utc,context);
                     writer.Reset("no_verified_window");
                 } else {
                     context["capture"] = target.Metadata();
-                    if (map != null) context["telemetry_at_trigger"] = map.Snapshot(mark.At);
                     writer.Mark(mark.At,mark.Utc,context);
                 }
             }
         }
 
-        private static int Record(Source source, string dir, Options options)
+        private static int Record(Source source, string dir, Options options, RecorderConsole console)
         {
-            using (var writer = new EventRecorder(dir,Version))
+            using (var writer = new EventRecorder(dir,Version,console.Log))
             using (var map = options.Map ? new Telemetry(dir) : null)
             using (var binding = new Binding(options.Key ?? Binding.Saved())) {
                 if (map != null) map.Start();
-                Console.WriteLine("标记键  " + binding.Text + "   8111  " + (map == null ? "关闭" : "开启") +
+                console.Log("标记键  " + binding.Text + "   8111  " + (map == null ? "关闭" : "开启") +
                     "\n请回到游戏照常点标，按 Ctrl+C 结束。");
                 binding.Start();
                 string last = null;
                 while (!Stop.WaitOne(0)) {
                     double start = Desktop.Now(), stamp;
                     int generation = source.Generation;
+                    GameTarget previous = source.Target;
+                    string previousStatus = source.Status;
                     bool got = source.Read(out stamp);
-                    if (generation != source.Generation) writer.Reset("game_window_changed");
-                    Marks(binding,source,writer,map);
+                    if (generation != source.Generation) {
+                        // A mark can arrive between reads, just before Alt+Tab.
+                        // Consume it against its own window before dropping the pre-roll.
+                        if (previous != null) Marks(binding,writer,map,previous,previousStatus,true);
+                        writer.Reset("game_window_changed");
+                    }
+                    Marks(binding,writer,map,source.Target,source.Status);
                     if (got) {
                         var reader = source.Reader;
                         var t = reader.Target;
                         writer.Frame(RecordedFrame.Encode(reader.Pixels,t.Width,t.Height,t.Width*4,stamp,stamp,
                                                           map == null ? null : map.Snapshot(stamp)));
                     }
-                    Marks(binding,source,writer,map);
+                    Marks(binding,writer,map,source.Target,source.Status);
                     writer.Advance(Desktop.Now());
-                    if (source.Status != last) { last = source.Status; Console.WriteLine(last); }
+                    if (source.Status != last) { last = source.Status; console.Log(last); }
                     Stop.WaitOne(Math.Max(0,(int)(1000*(start+EventRecorder.Interval-Desktop.Now()))));
                 }
-                Marks(binding,source,writer,map);
+                binding.StopPolling();
+                Marks(binding,writer,map,source.Target,source.Status);
                 writer.Reset("stopped");
-                Console.WriteLine("正在写完 " + writer.Count + " 个标记事件。");
+                console.Log("正在写完 " + writer.Count + " 个标记事件。");
             }
-            Console.WriteLine("已完成  " + dir);
+            console.Log("已完成  " + dir);
             return 0;
         }
 
@@ -163,13 +184,13 @@ namespace WTMapRecorder
             return grid;
         }
 
-        private static int Check(Source source, string dir)
+        private static int Check(Source source, string dir, RecorderConsole console)
         {
             double deadline = Desktop.Now()+45, firstStamp=0;
             byte[] firstGrid=null, firstJpeg=null;
             bool changed=false;
             var report = new Dictionary<string, object>{{"version",Version},{"backend","DXGI Desktop Duplication"},{"status","timeout"}};
-            Console.WriteLine("请切回游戏并移动视角两三秒。");
+            console.Log("请切回游戏并移动视角两三秒。");
             while (Desktop.Now()<deadline && !Stop.WaitOne(40)) {
                 double stamp;
                 int generation=source.Generation;
@@ -197,7 +218,7 @@ namespace WTMapRecorder
             }
             report["last_message"]=source.Status;
             File.WriteAllText(Path.Combine(dir,"check.json"),new JavaScriptSerializer().Serialize(report),new UTF8Encoding(false));
-            Console.WriteLine(changed?"已检测到画面更新，请核对两张完整游戏图。":"未确认画面更新。"+source.Status);
+            console.Log(changed?"已检测到画面更新，请核对两张完整游戏图。":"未确认画面更新。"+source.Status);
             return changed?0:1;
         }
     }

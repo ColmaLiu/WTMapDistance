@@ -6,10 +6,12 @@
 
 1. 将 ZIP 完整解压到可写目录，保持 `WTMapRecorder.exe` 与 `wtmd_dxgi.dll` 在同一目录。
 2. 游戏使用窗口化或无边框模式，客户区完整位于一块未旋转的显示器上。双击 `check-capture.cmd` 后切回游戏，移动视角两三秒，在输出目录核对 `game-1.jpg` 和 `game-2.jpg`。
-3. 双击 `record.cmd`，回到游戏正常点小队标记。未配置小队键时默认使用 `Ctrl+V`。
+3. 双击 `record.cmd`，回到游戏正常点小队标记。未配置小队键时默认使用 `Ctrl+V`。看到“正在采样”表示已收到游戏画面。每次点标后，采集器收集随后约 0.72 秒的画面，随即在本批次的 `event-*/full/` 写入 JPG，并在控制台显示张数。一局中可以直接查看已写好的事件。
 4. 一局结束后在采集器控制台按 `Ctrl+C`，等它打印“已完成”。打包整个批次，保留地图底图 `maps/` 和各事件的 `trace.json`、`full/*.jpg`。
 
 DXGI 只截取屏幕上可见的游戏客户区。盖在游戏上的通知、置顶窗口和叠加层也可能出现在截图里。切出游戏、窗口跨屏或显示器旋转时，采集会暂停或提示不支持。
+
+如果某次显示 `0 JPG`，请保留该事件的 `trace.json`。`context.capture_status_at_dispatch` 记录处理点标时的取帧状态，`context.trigger_to_dispatch_ms` 记录从检测到按键到处理它的延迟。
 
 ```powershell
 .\record.cmd --hotkey middle
