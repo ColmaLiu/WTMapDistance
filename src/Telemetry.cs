@@ -48,6 +48,8 @@ namespace WTMapRecorder
         }
 
         private readonly string mapDirectory, endpoint;
+        private readonly Action<string> report;
+        private string lastPlayerStatus;
         private readonly string objectsConnectionGroup = Guid.NewGuid().ToString("N");
         private readonly object sync = new object();
         private readonly List<Observation> history = new List<Observation>(32);
@@ -59,11 +61,12 @@ namespace WTMapRecorder
         private double retryImageAfter;
         private bool requestIdentity;
 
-        public Telemetry(string runDirectory) : this(runDirectory, 8111) { }
+        public Telemetry(string runDirectory, Action<string> report = null) : this(runDirectory, 8111, report) { }
 
         // Tests can host an isolated fixture on an ephemeral loopback port.
-        internal Telemetry(string runDirectory, int port)
+        internal Telemetry(string runDirectory, int port, Action<string> report = null)
         {
+            this.report = report;
             mapDirectory = Path.Combine(runDirectory, "maps");
             endpoint = "http://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture);
         }
@@ -181,7 +184,24 @@ namespace WTMapRecorder
                 if (history.Count == 32) history.RemoveAt(0);
                 history.Add(new Observation { Completed = Now(), Observed = observed, Payload = sample });
             }
+            ReportPlayer(sample);
             if (geometryKey != null && imageHash == null && Now() >= retryImageAfter) UpdateImage(info);
+        }
+
+        private void ReportPlayer(Dictionary<string, object> sample)
+        {
+            if (report == null) return;
+            string state = Field(sample, "player_status") as string ?? (string)sample["status"];
+            if (state == lastPlayerStatus) return;
+            lastPlayerStatus = state;
+            var xy = Field(sample, "player_xy") as double[];
+            if (xy != null)
+                report(String.Format(CultureInfo.InvariantCulture,
+                    "8111 已取得本人坐标  x={0:F6}  y={1:F6}", xy[0], xy[1]));
+            else if (state == "empty_body")
+                report("8111 本人坐标缺失：/map_obj.json 返回 0 字节。可在游戏中显示助手二维码，用 WT Assistant 打开战术地图，然后观察此处。");
+            else
+                report("8111 本人坐标暂缺  " + state);
         }
 
         private void ResetMap(string key)
@@ -272,6 +292,7 @@ namespace WTMapRecorder
                 {
                     if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
                     objects.Classify(text);
+                    if (objects.BodyKind == "empty") throw new Unavailable("empty_body");
                 }
                 return json.DeserializeObject(text);
             }

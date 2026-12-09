@@ -22,6 +22,8 @@ DXGI 只截取屏幕上可见的游戏客户区。盖在游戏上的通知、置
 
 默认从本机 8111 读取地图和本人位置。录像使用 schema 2，每个采样时刻保存一张原分辨率完整游戏客户区 JPG，快照随帧写入。
 
+运行 `record.cmd` 后，控制台会在 8111 本人坐标状态改变时提示。若显示 `/map_obj.json` 返回 0 字节，可在出生界面或游戏设置中显示助手二维码，用官方 WT Assistant 的战术地图扫码并保持连接。有玩家报告连接后对象列表恢复。看到“8111 已取得本人坐标”和具体 x/y 后即可确认当前对局读到了玩家位置。[游戏更新说明](https://warthunder.com/en/game/changelog/current/1863) · [同类空响应的实测反馈](https://forum.warthunder.com/t/the-response-for-127-0-0-1-8111-map-obj-json-in-the-webui-is-empty/355087)
+
 每次点标的控制台输出也会显示当时的底图与本人位置状态。只要地图边界有效且底图下载成功，即使玩家列表暂时不可读，批次仍会保存底图。此时快照的 `status` 为 `no_player`，`player_xy` 为空，读取错误可在 `player_status` 查看。
 
 在 `trace.json` 的 `context.telemetry_at_trigger` 和 `files.<帧名>.telemetry` 中，`objects_response_bytes` 统计采集器从 `/map_obj.json` 的 HTTP 200 正文实际读到的字节数。对应的 `objects_body_kind` 取值如下。

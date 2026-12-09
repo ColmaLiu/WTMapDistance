@@ -78,7 +78,7 @@ namespace WTMapRecorder
 
     internal static class Program
     {
-        internal const string Version = "0.6.4";
+        internal const string Version = "0.6.5";
         private static readonly ManualResetEvent Stop = new ManualResetEvent(false);
         internal static int Main(string[] args)
         {
@@ -131,7 +131,7 @@ namespace WTMapRecorder
         private static int Record(Source source, string dir, Options options, RecorderConsole console)
         {
             using (var writer = new EventRecorder(dir,Version,console.Log))
-            using (var map = options.Map ? new Telemetry(dir) : null)
+            using (var map = options.Map ? new Telemetry(dir, console.Log) : null)
             using (var binding = new Binding(options.Key ?? Binding.Saved())) {
                 if (map != null) map.Start();
                 console.Log("标记键  " + binding.Text + "   8111  " + (map == null ? "关闭" : "开启") +

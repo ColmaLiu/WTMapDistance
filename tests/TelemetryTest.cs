@@ -80,6 +80,7 @@ internal sealed class TelemetryTest
                             if (Mode == 8) objects = "{\"valid\":false,\"objects\":" + objects + "}";
                             if (Mode == 9) { objects = "null"; truncate = true; }
                             if (Mode == 10 && (!identity || close)) objects = "";
+                            if (Mode == 11) objects = "";
                             string overrideBody = ObjectsBody;
                             if (overrideBody != null) { objects = overrideBody; closeDelimited = true; }
                             body = Encoding.UTF8.GetBytes(objects);
@@ -188,6 +189,26 @@ internal sealed class TelemetryTest
         string dir = Path.Combine(Path.GetTempPath(), "wtmd-telemetry-" + Guid.NewGuid().ToString("N"));
         try
         {
+            // Both profiles get Content-Length: 0 until the game begins
+            // publishing its object list. No hotkey or game window is needed.
+            using (var fixture = new Fixture())
+            {
+                var notices = new List<string>();
+                using (var source = new Telemetry(dir, fixture.Port, notices.Add))
+                {
+                    fixture.Mode = 11;
+                    source.Start();
+                    foreach (string profile in new[] {"identity", "close"})
+                    {
+                        var empty = Wait(source, "no_player", "ok", s => Equals(s["objects_request_profile"], profile));
+                        Check(Equals(empty["objects_content_length"], 0L) && Equals(empty["player_status"], "empty_body")
+                              && empty["player_xy"] == null && !empty.ContainsKey("objects_shape"));
+                    }
+                    fixture.Mode = 0;
+                    Wait(source, "ok", "ok");
+                }
+                Check(notices.Count == 2 && notices[0].Contains("0 字节") && notices[1].Contains("x=0.250000  y=0.500000"));
+            }
             using (var fixture = new Fixture())
             using (var source = new Telemetry(dir, fixture.Port))
             {
