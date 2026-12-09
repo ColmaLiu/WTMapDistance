@@ -11,7 +11,7 @@ namespace WTMapRecorder
     internal sealed class Options
     {
         internal string Output = "recordings", Key;
-        internal bool Check, Map = true, Pooled = true, Help, Version;
+        internal bool Check, Map = true, Help, Version;
         internal static Options Parse(string[] args)
         {
             var options = new Options();
@@ -25,9 +25,8 @@ namespace WTMapRecorder
                         break;
                     case "--check": options.Check = true; break;
                     case "--map-transport":
-                        if (++i >= args.Length || (args[i] != "pooled" && args[i] != "adaptive"))
-                            throw new ArgumentException("--map-transport 需要 pooled 或 adaptive");
-                        options.Pooled = args[i] == "pooled";
+                        if (++i >= args.Length || args[i] != "pooled")
+                            throw new ArgumentException("8111 采样使用连接复用。请直接运行 record.cmd。");
                         break;
                     case "--telemetry": options.Map = true; break;
                     case "--no-telemetry": options.Map = false; break;
@@ -83,7 +82,7 @@ namespace WTMapRecorder
 
     internal static class Program
     {
-        internal const string Version = "0.6.6";
+        internal const string Version = "0.6.7";
         private static readonly ManualResetEvent Stop = new ManualResetEvent(false);
         internal static int Main(string[] args)
         {
@@ -91,7 +90,7 @@ namespace WTMapRecorder
                 Console.OutputEncoding = new UTF8Encoding(false);
                 Options options = Options.Parse(args);
                 if (options.Help) {
-                    Console.WriteLine("WTMapRecorder [--check] [--hotkey Ctrl+V|F8|middle|x1|x2] [--output 目录] [--map-transport pooled|adaptive] [--no-telemetry] [--version]");
+                    Console.WriteLine("WTMapRecorder [--check] [--hotkey Ctrl+V|F8|middle|x1|x2] [--output 目录] [--no-telemetry] [--version]");
                     return 0;
                 }
                 if (options.Version) { Console.WriteLine("WTMapRecorder " + Version); return 0; }
@@ -136,11 +135,10 @@ namespace WTMapRecorder
         private static int Record(Source source, string dir, Options options, RecorderConsole console)
         {
             using (var writer = new EventRecorder(dir,Version,console.Log))
-            using (var map = options.Map ? new Telemetry(dir, console.Log, options.Pooled) : null)
+            using (var map = options.Map ? new Telemetry(dir, console.Log) : null)
             using (var binding = new Binding(options.Key ?? Binding.Saved())) {
                 if (map != null) map.Start();
-                string telemetryMode = options.Pooled ? "复用连接，目标 8 Hz" : "自适应请求头";
-                console.Log("标记键  " + binding.Text + "   8111  " + (map == null ? "关闭" : telemetryMode) +
+                console.Log("标记键  " + binding.Text + "   8111  " + (map == null ? "关闭" : "复用连接，目标 8 Hz") +
                     "\n请回到游戏照常点标，按 Ctrl+C 结束。");
                 binding.Start();
                 string last = null;

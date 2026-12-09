@@ -59,11 +59,10 @@ internal sealed class TelemetryTest
                         string first = reader.ReadLine();
                         if (first == null) break;
                         string path = first.Split(' ')[1];
-                        bool identity = false, close = false;
+                        bool close = false;
                         string line;
                         while (!string.IsNullOrEmpty(line = reader.ReadLine()))
                         {
-                            if (line.Equals("Accept-Encoding: identity", StringComparison.OrdinalIgnoreCase)) identity = true;
                             if (line.Equals("Connection: close", StringComparison.OrdinalIgnoreCase)) close = true;
                         }
                         byte[] body;
@@ -89,7 +88,6 @@ internal sealed class TelemetryTest
                             if (Mode == 7) objects = "{\"objects\":" + objects + "}";
                             if (Mode == 8) objects = "{\"valid\":false,\"objects\":" + objects + "}";
                             if (Mode == 9) { objects = "null"; truncate = true; }
-                            if (Mode == 10 && (!identity || close)) objects = "";
                             if (Mode == 11) objects = "";
                             string overrideBody = ObjectsBody;
                             if (overrideBody != null) { objects = overrideBody; closeDelimited = true; }
@@ -187,24 +185,6 @@ internal sealed class TelemetryTest
         Console.WriteLine("Verified response byte counts and kinds in trigger and frame trace.json snapshots, including close-delimited bodies and a truncated read.");
     }
 
-    private static void CheckRequestProfiles(Fixture fixture, Telemetry source)
-    {
-        fixture.Mode = 10;
-        var empty = Wait(source, "no_player", "ok", s =>
-            object.Equals(s["objects_body_kind"], "empty") && object.Equals(s["objects_request_profile"], "close"));
-        Check((long)empty["objects_content_length"] == 0 && empty["player_xy"] == null);
-        var found = Wait(source, "ok", "ok", s => object.Equals(s["objects_request_profile"], "identity"));
-        Check(((double[])found["player_xy"])[0] == .25 && (long)found["objects_content_length"] == (int)found["objects_response_bytes"]);
-        Check(object.Equals(found["map_image_sha256"], empty["map_image_sha256"]));
-        fixture.ObjectsBody = "";
-        foreach (string profile in new[] {"identity", "close"})
-        {
-            var unavailable = Wait(source, "no_player", "ok", s => object.Equals(s["objects_request_profile"], profile));
-            Check(unavailable["player_xy"] == null && object.Equals(unavailable["objects_response_bytes"], 0));
-        }
-        fixture.ObjectsBody = null;
-        Console.WriteLine("Verified player recovery on an identity-sensitive fixture and fresh no-player snapshots on both empty request profiles.");
-    }
     private static void CheckPooledPolling(string dir)
     {
         using (var fixture = new Fixture(keepAlive: true))
@@ -227,6 +207,8 @@ internal sealed class TelemetryTest
                 fixture.Mode = 12; // The server publishes a player but closes its socket.
                 var valid = Wait(source, "ok", "ok", s => fixture.Connections >= 2);
                 Check(((double[])valid["player_xy"])[0] == .25 && Equals(valid["objects_request_profile"], "pooled"));
+                Check((long)valid["objects_content_length"] == (int)valid["objects_response_bytes"]
+                      && Equals(valid["map_image_sha256"], empty["map_image_sha256"]));
                 fixture.Mode = 11;
                 Check(Wait(source, "no_player", "ok")["player_xy"] == null);
                 fixture.Mode = 3;
@@ -249,7 +231,7 @@ internal sealed class TelemetryTest
         {
             CheckPooledPolling(dir);
             using (var fixture = new Fixture())
-            using (var source = new Telemetry(dir, fixture.Port, pooled: false))
+            using (var source = new Telemetry(dir, fixture.Port))
             {
                 double before = Now();
                 fixture.Mode = 6;
@@ -278,7 +260,6 @@ internal sealed class TelemetryTest
                     Check(BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(png))).Replace("-", "").ToLowerInvariant() == hash);
                 using (Image image = Image.FromFile(png))
                     Check(image.Width == 128 && image.Height == 80 && image.RawFormat.Guid == ImageFormat.Png.Guid);
-                CheckRequestProfiles(fixture, source);
                 fixture.Mode = 1;
                 Check(Wait(source, "no_player", "ok")["player_xy"] == null && fixture.Images == 1);
                 fixture.Mode = 2;

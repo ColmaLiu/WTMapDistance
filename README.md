@@ -38,11 +38,9 @@ DXGI 只截取屏幕上可见的游戏客户区。盖在游戏上的通知、置
 
 字节数包括空白和 UTF-8 字节序标记。缺少这两个字段表示该快照没有可记录的响应正文诊断。
 
-默认的 `objects_request_profile` 为 `pooled`，表示允许连接复用。空正文会让当次 `player_xy` 留空，后续请求继续使用同一模式。`objects_poll_interval_ms` 是本次与上次对象请求开始时刻的实际间隔，首次请求为 `null`。`objects_content_length` 是响应头中声明的字节数，缺少长度头时为 `null`。
+`objects_request_profile` 为 `pooled`，表示允许连接复用。`objects_poll_interval_ms` 是相邻两次对象请求开始时刻的实际间隔，首次请求为 `null`。`objects_content_length` 是响应头中声明的字节数，缺少长度头时为 `null`。
 
-如需对比请求方式，可运行 `record.cmd --map-transport adaptive`。此模式每轮完成后等待 400 毫秒，读到 0 字节后在 `close` 和 `identity` 请求头之间切换。
-
-若游戏持续返回 0 字节，可以在同一局里观察连接官方 WT Assistant 战术地图前后的变化。有玩家报告连接后对象列表恢复。[游戏更新说明](https://warthunder.com/en/game/changelog/current/1863) · [同类空响应的实测反馈](https://forum.warthunder.com/t/the-response-for-127-0-0-1-8111-map-obj-json-in-the-webui-is-empty/355087)
+若在对局中持续看到“/map_obj.json 返回 0 字节”，可以重启游戏客户端，重新进入对局。控制台出现“8111 已取得本人坐标”并显示 x/y 后即可确认恢复。
 
 ## 构建和验证
 

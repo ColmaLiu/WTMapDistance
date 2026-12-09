@@ -37,7 +37,6 @@ namespace WTMapRecorder
             internal int BytesRead;
             internal string BodyKind;
             internal long ContentLength;
-            internal bool RequestIdentity;
 
             internal void Classify(string text)
             {
@@ -49,7 +48,6 @@ namespace WTMapRecorder
 
         private readonly string mapDirectory, endpoint;
         private const double ObjectPeriod = 1.0 / 8;
-        private readonly bool pooled;
         private readonly string connectionGroup = Guid.NewGuid().ToString("N");
         private ServicePoint servicePoint;
         private Dictionary<string, object> confirmedMap;
@@ -64,15 +62,13 @@ namespace WTMapRecorder
         private HttpWebRequest activeRequest;
         private string geometryKey, imageHash, imageStatus = "pending";
         private double retryImageAfter;
-        private bool requestIdentity;
 
-        public Telemetry(string runDirectory, Action<string> report = null, bool pooled = true)
-            : this(runDirectory, 8111, report, pooled) { }
+        public Telemetry(string runDirectory, Action<string> report = null)
+            : this(runDirectory, 8111, report) { }
 
         // Tests can host an isolated fixture on an ephemeral loopback port.
-        internal Telemetry(string runDirectory, int port, Action<string> report = null, bool pooled = true)
+        internal Telemetry(string runDirectory, int port, Action<string> report = null)
         {
-            this.pooled = pooled;
             this.report = report;
             mapDirectory = Path.Combine(runDirectory, "maps");
             endpoint = "http://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture);
@@ -136,7 +132,7 @@ namespace WTMapRecorder
             {
                 Poll();
                 double now = Now();
-                if (pooled && geometryKey != null)
+                if (geometryKey != null)
                 {
                     // Anchor to the clock, not the response time. Skip missed
                     // slots after a slow response or map image download.
@@ -164,7 +160,6 @@ namespace WTMapRecorder
                 // request too. A mismatch discards the sample and the cache.
                 info = confirmedMap ?? MapInfo();
                 string key = json.Serialize(info);
-                objects.RequestIdentity = !pooled && key == geometryKey && requestIdentity;
                 double begin = Now();
                 if (lastObjectStart > 0) intervalMs = Math.Round((begin - lastObjectStart) * 1000, 1);
                 lastObjectStart = begin;
@@ -178,12 +173,7 @@ namespace WTMapRecorder
                 var after = MapInfo();
                 if (json.Serialize(after) != key) throw new Unavailable("map_changed");
                 if (key != geometryKey) ResetMap(key);
-                if (pooled) confirmedMap = after;
-                // Try the other header set on the next regular poll after an
-                // empty body. A valid player list keeps its working profile.
-                if (!pooled)
-                    requestIdentity = objects.BodyKind == "empty" ? !objects.RequestIdentity :
-                        objects.RequestIdentity && playerError == null;
+                confirmedMap = after;
                 observed = (begin + end) / 2;
                 sample = Status(player == null ? "no_player" : "ok");
                 sample["map"] = info;
@@ -204,7 +194,7 @@ namespace WTMapRecorder
             {
                 sample["objects_response_bytes"] = objects.BytesRead;
                 sample["objects_body_kind"] = objects.BodyKind;
-                sample["objects_request_profile"] = pooled ? "pooled" : objects.RequestIdentity ? "identity" : "close";
+                sample["objects_request_profile"] = "pooled";
                 sample["objects_poll_interval_ms"] = intervalMs;
                 sample["objects_content_length"] = objects.ContentLength >= 0 ? (long?)objects.ContentLength : null;
             }
@@ -241,7 +231,6 @@ namespace WTMapRecorder
             imageHash = null;
             imageStatus = "pending";
             retryImageAfter = 0;
-            requestIdentity = false;
         }
 
         private byte[] Get(string path, int limit, ObjectsResponse objects = null)
@@ -249,15 +238,10 @@ namespace WTMapRecorder
             var request = (HttpWebRequest)WebRequest.Create(endpoint + path);
             request.Proxy = null;
             request.AllowAutoRedirect = false;
-            bool identity = objects != null && objects.RequestIdentity;
-            request.KeepAlive = pooled || identity;
-            if (request.KeepAlive)
-            {
-                request.CachePolicy = new RequestCachePolicy(RequestCacheLevel.BypassCache);
-                request.ConnectionGroupName = connectionGroup;
-                servicePoint = request.ServicePoint;
-            }
-            if (identity) request.Headers[HttpRequestHeader.AcceptEncoding] = "identity";
+            request.KeepAlive = true;
+            request.CachePolicy = new RequestCachePolicy(RequestCacheLevel.BypassCache);
+            request.ConnectionGroupName = connectionGroup;
+            servicePoint = request.ServicePoint;
             request.Timeout = request.ReadWriteTimeout = 1000;
             request.MaximumResponseHeadersLength = 32;
             double deadline = Now() + 1.5;
@@ -306,7 +290,6 @@ namespace WTMapRecorder
             catch (ObjectDisposedException) { throw new Unavailable("connection_error"); }
             finally
             {
-                if (identity) request.ServicePoint.CloseConnectionGroup(connectionGroup);
                 lock (sync) { activeRequest = null; }
             }
         }
