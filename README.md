@@ -36,6 +36,8 @@ DXGI 只截取屏幕上可见的游戏客户区。盖在游戏上的通知、置
 
 字节数包括空白和 UTF-8 字节序标记。缺少这两个字段表示该快照没有可记录的响应正文诊断。
 
+若玩家接口读到 0 字节，下一次正常轮询会切换请求头。快照的 `objects_request_profile` 为 `close` 时发送 `Connection: close`，为 `identity` 时显式请求未压缩的正文，再于读取完成后关闭连接。两种方式交替收到空正文时，本人坐标持续留空。取得有效列表后会沿用成功的方式。`objects_content_length` 是响应头中声明的字节数，缺少长度头时为 `null`。
+
 ## 构建和验证
 
 在安装了 .NET Framework 4.8、Visual Studio C++ x64 工具和 Windows SDK 的电脑上，在已加载 x64 C++ 工具链的 PowerShell 中切换到项目目录，执行以下命令。也可用环境变量 `WTMD_ZIG` 指向 `zig.exe` 的完整路径，以 Zig 编译 C++ DLL。

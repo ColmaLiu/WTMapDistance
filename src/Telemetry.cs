@@ -8,6 +8,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Cache;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -35,6 +36,8 @@ namespace WTMapRecorder
         {
             internal int BytesRead;
             internal string BodyKind;
+            internal long ContentLength;
+            internal bool RequestIdentity;
 
             internal void Classify(string text)
             {
@@ -45,6 +48,7 @@ namespace WTMapRecorder
         }
 
         private readonly string mapDirectory, endpoint;
+        private readonly string objectsConnectionGroup = Guid.NewGuid().ToString("N");
         private readonly object sync = new object();
         private readonly List<Observation> history = new List<Observation>(32);
         private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 512 * 1024, RecursionLimit = 32 };
@@ -53,6 +57,7 @@ namespace WTMapRecorder
         private HttpWebRequest activeRequest;
         private string geometryKey, imageHash, imageStatus = "pending";
         private double retryImageAfter;
+        private bool requestIdentity;
 
         public Telemetry(string runDirectory) : this(runDirectory, 8111) { }
 
@@ -132,6 +137,7 @@ namespace WTMapRecorder
             {
                 info = MapInfo();
                 string key = json.Serialize(info);
+                objects.RequestIdentity = key == geometryKey && requestIdentity;
                 double begin = Now();
                 double[] player = null;
                 string playerError = null, objectsShape = null;
@@ -142,6 +148,10 @@ namespace WTMapRecorder
                 // attach either endpoint's response across a map transition.
                 if (json.Serialize(MapInfo()) != key) throw new Unavailable("map_changed");
                 if (key != geometryKey) ResetMap(key);
+                // Try the other header set on the next regular poll after an
+                // empty body. A valid player list keeps its working profile.
+                requestIdentity = objects.BodyKind == "empty" ? !objects.RequestIdentity :
+                    objects.RequestIdentity && playerError == null;
                 observed = (begin + end) / 2;
                 sample = Status(player == null ? "no_player" : "ok");
                 sample["map"] = info;
@@ -162,6 +172,8 @@ namespace WTMapRecorder
             {
                 sample["objects_response_bytes"] = objects.BytesRead;
                 sample["objects_body_kind"] = objects.BodyKind;
+                sample["objects_request_profile"] = objects.RequestIdentity ? "identity" : "close";
+                sample["objects_content_length"] = objects.ContentLength >= 0 ? (long?)objects.ContentLength : null;
             }
             lock (sync)
             {
@@ -178,6 +190,7 @@ namespace WTMapRecorder
             imageHash = null;
             imageStatus = "pending";
             retryImageAfter = 0;
+            requestIdentity = false;
         }
 
         private byte[] Get(string path, int limit, ObjectsResponse objects = null)
@@ -185,7 +198,16 @@ namespace WTMapRecorder
             var request = (HttpWebRequest)WebRequest.Create(endpoint + path);
             request.Proxy = null;
             request.AllowAutoRedirect = false;
-            request.KeepAlive = false;
+            bool identity = objects != null && objects.RequestIdentity;
+            request.KeepAlive = identity;
+            if (identity)
+            {
+                request.Headers[HttpRequestHeader.AcceptEncoding] = "identity";
+                request.CachePolicy = new RequestCachePolicy(RequestCacheLevel.BypassCache);
+                // Omit Connection: Close in HTTP/1.1 while still closing this
+                // sampler's connection after the complete response is read.
+                request.ConnectionGroupName = objectsConnectionGroup;
+            }
             request.Timeout = request.ReadWriteTimeout = 1000;
             request.MaximumResponseHeadersLength = 32;
             double deadline = Now() + 1.5;
@@ -199,7 +221,11 @@ namespace WTMapRecorder
                 using (var response = (HttpWebResponse)request.GetResponse())
                 {
                     if (response.StatusCode != HttpStatusCode.OK) throw new Unavailable("http_error");
-                    if (objects != null) objects.BodyKind = "read_error";
+                    if (objects != null)
+                    {
+                        objects.BodyKind = "read_error";
+                        objects.ContentLength = response.ContentLength;
+                    }
                     if (response.ContentLength > limit) throw new Unavailable("oversized");
                     using (Stream input = response.GetResponseStream())
                     using (var output = new MemoryStream())
@@ -228,7 +254,11 @@ namespace WTMapRecorder
             }
             catch (IOException) { throw new Unavailable("connection_error"); }
             catch (ObjectDisposedException) { throw new Unavailable("connection_error"); }
-            finally { lock (sync) { activeRequest = null; } }
+            finally
+            {
+                if (identity) request.ServicePoint.CloseConnectionGroup(objectsConnectionGroup);
+                lock (sync) { activeRequest = null; }
+            }
         }
 
         private object GetJson(string path, ObjectsResponse objects = null)

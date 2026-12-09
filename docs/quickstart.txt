@@ -12,6 +12,8 @@
    启用 8111 时，同一行会显示点标时的底图和本人位置状态。显示“底图 就绪”表示底图已经保存。
    trace.json 的点标和逐帧遥测中，objects_response_bytes 是 /map_obj.json 正文的实际读取字节数。
    objects_body_kind 中 empty 表示 0 字节，whitespace 表示全空白，json_null 表示 JSON 字面值 null。
+   读到 0 字节时，下一轮会自动切换请求方式。objects_request_profile 显示 close 或 identity，
+   objects_content_length 显示服务端声明的正文长度，缺少长度头时为 null。
    盖在游戏上的置顶窗口、聊天和叠加层可能入镜。游戏切到后台时暂停采图。
 4. 结束时回到控制台按 Ctrl+C，等它提示“已完成”。压缩 recordings 下整个批次，
    一起保留 maps、event-*/full 和 trace.json。
