@@ -16,7 +16,7 @@ from typing import Iterator
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from .cli import configure_console
 from .capture_quality import FrameStats, StaticSequence
@@ -373,6 +373,8 @@ def analyze_path(root: Path, mode: str = "live", *, full_frames: bool = False) -
 
 def write_contact_sheet(folder: Path, report: dict, path: Path):
     """Create a chronological, unannotated view for offline human review."""
+    from PIL import ImageDraw
+
     keys = list(report["timing_ms"])
     if not keys:
         raise ValueError("该事件没有可预览的图片")

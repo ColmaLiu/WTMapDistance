@@ -101,14 +101,35 @@ python -s -m pytest -q tests
 
 ## 打包 Windows 可执行文件
 
-在已安装项目依赖的环境中运行下面的命令，构建实时测距程序。
+在 Windows x64 项目目录运行以下命令。单文件程序可直接启动。便携包需要完整解压，运行其中的 `WTMapDistance.exe`。两者使用同一份界面、图像处理代码和打包配置。
 
 ```powershell
 .\dxgi\build.cmd
+$env:WTMD_BUILD_LAYOUT = 'compact'
 python -s -m PyInstaller --noconfirm --clean WTMapDistance.spec
+python -s scripts/package_portable.py
 ```
 
-输出文件位于 `dist\WTMapDistance.exe`。
+输出为 `dist\WTMapDistance.exe` 和 `dist\WTMapDistance-Windows-x64.7z`。单文件程序在启动时将压缩的界面与图像库还原到本次运行的临时目录，并校验每个文件的 SHA-256。将 `WTMD_BUILD_LAYOUT` 设为 `file` 可使用 PyInstaller 的常规单文件布局。
+
+便携包只需解压一次。可用 `tar -xf WTMapDistance-Windows-x64.7z` 解压，再打开 `WTMapDistance\WTMapDistance.exe`。生成便携包需要支持 7z/LZMA2 的 Windows `tar.exe`。
+
+### 构建发行包使用的依赖
+
+使用 CPython 3.12 x64，并先在独立虚拟环境中安装 `requirements.txt`。GitHub Actions 的 **Build OpenCV** 和 **Build NumPy wheel** 工作流可生成以下两个构建输入。
+
+1. 将 `cv2-windows-x64-cp312` 解压至 `build/cv-runtime/`，使其中直接包含 `cv2.pyd` 和许可证文件。工作流从固定版本的 OpenCV 编译特征提取、配准、图像处理和编解码模块。
+2. 将 `numpy-windows-x64` 解压至 `build/wheels/`。该 wheel 使用 NumPy 自带的线性代数实现。运行以下命令安装 wheel、验证依赖并执行测试，然后执行上面的打包命令。
+
+```powershell
+$wheel = (Get-Item build/wheels/numpy-*.whl).FullName
+python -m pip install --no-deps --force-reinstall $wheel
+$env:WTMD_CV_RUNTIME = (Resolve-Path build/cv-runtime).Path
+$env:PYTHONPATH = $env:WTMD_CV_RUNTIME
+python -c "import cv2, os; from pathlib import Path; assert Path(cv2.__file__).resolve() == Path(os.environ['WTMD_CV_RUNTIME'], 'cv2.pyd')"
+.\dxgi\build.cmd
+python -s -m pytest -q tests
+```
 
 ## 项目结构
 
