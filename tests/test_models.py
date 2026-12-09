@@ -20,7 +20,7 @@ def test_map_roi_defaults_survive_empty_config() -> None:
     assert MapRoi.from_dict({}) == MapRoi()
 
 
-def test_new_config_options_round_trip_and_keep_legacy_defaults() -> None:
+def test_config_round_trip_and_defaults_for_missing_fields() -> None:
     config = AppConfig(
         hotkey="<alt>+q",
         force_manual_scale=True,
@@ -31,10 +31,10 @@ def test_new_config_options_round_trip_and_keep_legacy_defaults() -> None:
     )
     assert AppConfig.from_dict(config.to_dict()) == config
 
-    legacy = AppConfig.from_dict({"manual_scale_m": 225})
-    assert legacy.force_manual_scale is False
-    assert legacy.force_manual_grid is False
-    assert legacy.overlay_scale == 1.0
+    partial_config = AppConfig.from_dict({"manual_scale_m": 225})
+    assert partial_config.force_manual_scale is False
+    assert partial_config.force_manual_grid is False
+    assert partial_config.overlay_scale == 1.0
 
 
 def test_config_store_persists_overlay_placement_and_manual_overrides(tmp_path) -> None:

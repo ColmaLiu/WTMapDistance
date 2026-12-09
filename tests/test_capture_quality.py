@@ -5,7 +5,7 @@ import numpy as np
 from PIL import Image
 
 from wtmd.replay import analyze_event, analyze_path
-from legacy_recording import write_v1_event
+from recording_v1 import write_v1_event
 
 
 def make_static_event(run, index, at, one_changed_pixel=False):
@@ -28,7 +28,7 @@ def test_single_static_event_is_visible_and_can_be_a_valid_negative(tmp_path):
     assert report["summary"]["event_presence"]["tn"] == 1
 
 
-def test_replay_rechecks_entire_run_of_legacy_static_images(tmp_path):
+def test_replay_rechecks_entire_run_of_v1_static_images(tmp_path):
     run = tmp_path / "run"
     run.mkdir()
     folders = [make_static_event(run, i, 100 + i * 40) for i in range(1, 4)]
@@ -73,7 +73,7 @@ def test_replay_honors_recorded_static_warning_and_independent_verification(tmp_
     assert not analyze_event(folder)["eligible"]
 
 
-def test_legacy_context_image_is_separate_from_roi_inputs(tmp_path):
+def test_v1_context_image_is_separate_from_roi_inputs(tmp_path):
     folder = make_static_event(tmp_path, 1, 100)
     trace = json.loads((folder / "trace.json").read_text(encoding="utf-8"))
     trace["context"]["image_mode"] = "context"

@@ -6,7 +6,7 @@ from fnmatch import fnmatchcase
 project = Path(SPECPATH)
 dll = project / "wtmd" / "wtmd_dxgi.dll"
 if not dll.is_file():
-    raise SystemExit("Build the DXGI capture DLL first (native/build.cmd).")
+    raise SystemExit("Build the DXGI capture DLL first (dxgi/build.cmd).")
 
 a = Analysis(
     [str(project / "app.py")],

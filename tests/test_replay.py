@@ -9,7 +9,7 @@ from PIL import Image
 from scripts.replay_debug import analyze_session
 from wtmd.models import AppConfig
 from wtmd.replay import analyze_event, analyze_path, main, match_live_frames
-from legacy_recording import write_v1_event
+from recording_v1 import write_v1_event
 
 
 def _record(run: Path, number=1, marker=True):
@@ -99,7 +99,7 @@ def test_timing_gap_and_competing_slots_never_duplicate_a_frame(tmp_path):
     assert analyze_event(folder, "all")["eligible"] is True
 
 
-def test_legacy_debug_entry_uses_same_scale_and_selected_frame(tmp_path):
+def test_debug_entry_uses_same_scale_and_selected_frame(tmp_path):
     folder = _record(tmp_path)
     current = analyze_event(folder)
     trace = _trace(folder)
@@ -112,10 +112,10 @@ def test_legacy_debug_entry_uses_same_scale_and_selected_frame(tmp_path):
         (folder / entry["path"]).rename(folder / new_name)
         trace["files"][new_key] = dict(entry, path=new_name)
     _write(folder, "trace.json", trace)
-    legacy = analyze_session(folder)
-    assert legacy["selected_frame"] == "after-120ms"
-    assert legacy["distance_m"] == current["measurement"]["distance_m"]
-    assert legacy["visual_player"] == current["measurement"]["player_xy"]
+    debug_report = analyze_session(folder)
+    assert debug_report["selected_frame"] == "after-120ms"
+    assert debug_report["distance_m"] == current["measurement"]["distance_m"]
+    assert debug_report["visual_player"] == current["measurement"]["player_xy"]
 
 
 @pytest.mark.parametrize("damage", ["outside", "missing", "shape", "timestamp", "garbage", "badlabel"])

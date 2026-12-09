@@ -6,7 +6,7 @@ import pytest
 
 from wtmd.game_map_check import candidate_scale, compare_path, summarize
 from wtmd.models import AppConfig
-from legacy_recording import write_v1_event
+from recording_v1 import write_v1_event
 
 
 def test_offline_scale_comparison_uses_labeled_frame(tmp_path):

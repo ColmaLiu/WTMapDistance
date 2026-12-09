@@ -2,7 +2,7 @@
 
 一个面向《战争雷霆》陆战的独立小地图测距工具。按下游戏中的小队标记键后，程序识别小地图里的玩家位置和新增或移动的黄色感叹号，计算两者距离，并通过置顶透明提示显示结果。
 
-> 本项目是非官方第三方工具，与 Gaijin Entertainment 无关。实时测距通过游戏截图和本机 8111 地图接口工作。测距分支为 `dev/distance`。单独收集开发样本的工具见[采集器分支](https://github.com/ColmaLiu/WTMapDistance/tree/dev/recorder)。
+> 本项目是非官方第三方工具，与 Gaijin Entertainment 无关。实时测距通过游戏截图和本机 8111 地图接口工作。
 
 ## 功能
 
@@ -37,11 +37,11 @@
 cd WTMapDistance
 conda env create -f environment.yml
 conda activate wt-map-distance
-.\native\build.cmd
+.\dxgi\build.cmd
 python app.py
 ```
 
-从源码运行或打包前，需要先构建 DXGI 截图组件。可在 Visual Studio x64 Native Tools 命令行运行 `native\build.cmd`，也可将 Zig 加入 PATH 后运行同一脚本。发布包已内置该组件。
+从源码运行或打包前，需要先构建 DXGI 截图组件。可在 已加载 Visual Studio x64 C++ 工具链的命令行运行 `dxgi\build.cmd`，也可将 Zig 加入 PATH 后运行同一脚本。发布包已内置该组件。
 
 ## 使用方法
 
@@ -66,7 +66,7 @@ python app.py
 python -m wtmd.replay ".\recordings" --report replay-results.json
 ```
 
-回放器逐事件识别格式。新版录像用完整游戏截图、帧时间和当时的 8111 资料自动定位小地图。旧版录像默认读取原有的小地图 PNG；对同时含完整画面序列的旧录像，加 `--full-frames` 可检验自动定位。报告包含选中帧、测距结果和识别失败原因。详见[回放与标注说明](docs/offline-replay.md)和[地图数据研究](docs/map-research.md)。
+回放器逐事件识别格式。v2 录像用完整游戏截图、帧时间和当时的 8111 资料自动定位小地图。v1 录像默认读取小地图 PNG。如果 v1 录像还含完整画面序列，加 `--full-frames` 可检验自动定位。报告包含选中帧、测距结果和识别失败原因。详见[回放与标注说明](docs/offline-replay.md)和[地图数据研究](docs/map-research.md)。
 
 ## 调试会话
 
@@ -104,7 +104,7 @@ python -s -m pytest -q tests
 在已安装项目依赖的环境中运行下面的命令，构建实时测距程序。
 
 ```powershell
-.\native\build.cmd
+.\dxgi\build.cmd
 python -s -m PyInstaller --noconfirm --clean WTMapDistance.spec
 ```
 

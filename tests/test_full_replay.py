@@ -108,7 +108,7 @@ def test_full_frames_reject_tampered_map_before_localization(tmp_path):
     assert all(frame["status"] == "no_verified_map" for frame in event["localization"].values())
 
 
-def _native_full_recording(tmp_path):
+def _v2_full_recording(tmp_path):
     folder = _recording(tmp_path)
     path = folder / "trace.json"
     trace = json.loads(path.read_text(encoding="utf-8"))
@@ -120,8 +120,8 @@ def _native_full_recording(tmp_path):
     return folder
 
 
-def test_native_full_recording_auto_selects_full_frames_and_scores_client_coordinates(tmp_path):
-    folder = _native_full_recording(tmp_path)
+def test_v2_full_recording_auto_selects_full_frames_and_scores_client_coordinates(tmp_path):
+    folder = _v2_full_recording(tmp_path)
     label = {"marker": "present", "frame": "after-00", "marker_xy": [420, 260],
              "player_xy": [340, 260], "distance_m": 80}
     (folder / "labels.json").write_text(json.dumps(label), encoding="utf-8")
@@ -139,8 +139,8 @@ def test_native_full_recording_auto_selects_full_frames_and_scores_client_coordi
     ({"shape": None}, "完整画面尺寸"),
     ({"path": "../baseline.jpg"}, "帧记录不一致"),
 ])
-def test_native_manifest_checks_the_actual_full_jpeg_even_without_telemetry(tmp_path, patch, error):
-    folder = _native_full_recording(tmp_path)
+def test_v2_manifest_checks_the_actual_full_jpeg_even_without_telemetry(tmp_path, patch, error):
+    folder = _v2_full_recording(tmp_path)
     path = folder / "trace.json"
     trace = json.loads(path.read_text(encoding="utf-8"))
     trace["files"]["baseline"].update(telemetry=None, **patch)

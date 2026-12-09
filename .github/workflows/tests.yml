@@ -14,6 +14,6 @@ jobs:
           python-version: '3.11'
           cache: pip
       - run: python -m pip install -r requirements.txt
-      - run: .\native\build.cmd
+      - run: .\dxgi\build.cmd
       - run: python -c "import ctypes; dll = ctypes.CDLL(r'.\wtmd\wtmd_dxgi.dll'); assert dll.wtmd_dxgi_open(None, None) < 0"
       - run: python -m pytest -q

@@ -53,7 +53,7 @@ def analyze_session(folder: Path) -> dict:
         "frames": [asdict(item) for item in frames],
         "selected_frame": best.key if best else None,
         "selected_marker": asdict(selected) if selected else None,
-        "visual_player": measurement["player_xy"],  # Historical name in legacy reports.
+        "visual_player": measurement["player_xy"],
         "scale": measurement["scale"],
         "distance_m": measurement["distance_m"],
         "measurement": measurement,
