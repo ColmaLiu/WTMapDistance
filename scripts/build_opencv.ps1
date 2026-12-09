@@ -13,7 +13,7 @@ if ($LASTEXITCODE -ne 0 -or $commit -ne '0654a42e19215ef25b1d367d822f3c630447e7c
 }
 $build = [IO.Path]::GetFullPath($BuildRoot)
 $output = [IO.Path]::GetFullPath($Destination)
-$config = & $Python -c "import json, sys, sysconfig, numpy; from pathlib import Path; print(json.dumps([sys.executable, sysconfig.get_path('include'), str(Path(sys.base_prefix) / 'libs' / ('python%d%d.lib' % sys.version_info[:2])), numpy.get_include()]))" | ConvertFrom-Json
+$config = & $Python -c "import json, sys, sysconfig, numpy; from pathlib import Path; paths = [sys.executable, sysconfig.get_path('include'), Path(sys.base_prefix) / 'libs' / ('python%d%d.lib' % sys.version_info[:2]), numpy.get_include()]; print(json.dumps([Path(p).as_posix() for p in paths]))" | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0 -or $config.Count -ne 4) { throw 'Python and NumPy development headers are required.' }
 $options = @(
     '-DBUILD_LIST=calib3d,features2d,imgcodecs,imgproc,python3',
