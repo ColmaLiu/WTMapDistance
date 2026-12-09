@@ -133,7 +133,7 @@ class GameScreen:
             origin.x < m.left or origin.y < m.top or origin.x + client.right > m.right
             or origin.y + client.bottom > m.bottom
         ):
-            raise Unavailable("无黄框捕获需要游戏画面完整位于同一块显示器内")
+            raise Unavailable("请将游戏窗口完整移到同一块显示器上再截图")
         screen = self.screen()
         if screen is None:
             return Target(identity, client_px, (0, 0, 0, 0), (width, height), 1.)

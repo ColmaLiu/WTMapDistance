@@ -17,7 +17,7 @@ class DesktopFrames:
         try:
             self.dll = C.CDLL(str(path))
         except OSError as exc:
-            raise RuntimeError("无法加载无黄框捕获组件，请检查安装包或在设置中选择窗口捕获") from exc
+            raise RuntimeError("无法加载 DXGI 截图组件，请检查安装包或在设置中选择窗口捕获") from exc
         self.dll.wtmd_dxgi_open.argtypes = [C.c_void_p, C.POINTER(C.c_void_p)]
         self.dll.wtmd_dxgi_open.restype = C.c_int32
         self.dll.wtmd_dxgi_read.argtypes = [C.c_void_p, C.c_int32, C.c_int32, C.c_int32, C.c_int32,
