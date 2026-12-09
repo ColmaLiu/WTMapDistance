@@ -35,14 +35,14 @@ $options = @(
 )
 & cmake -S $sourcePath -B $build -G 'Visual Studio 17 2022' -A x64 @options
 if ($LASTEXITCODE -ne 0) { throw 'OpenCV configuration failed.' }
-& cmake --build $build --config MinSizeRel --target opencv_python3 --parallel
+& cmake --build $build --config Release --target opencv_python3 --parallel
 if ($LASTEXITCODE -ne 0) { throw 'OpenCV compilation failed.' }
 $modules = @(Get-ChildItem -LiteralPath $build -Recurse -Filter 'cv2*.pyd' -File)
 if ($modules.Count -ne 1) { throw "Expected one cv2 extension in $build. Found $($modules.Count)." }
 $null = New-Item -Path $output -ItemType Directory -Force
 Copy-Item -LiteralPath $modules[0].FullName -Destination (Join-Path $output 'cv2.pyd') -Force
 Copy-Item -LiteralPath (Join-Path $sourcePath 'LICENSE') -Destination (Join-Path $output 'OpenCV-LICENSE.txt') -Force
-& cmake --install $build --config MinSizeRel --component licenses --prefix $output
+& cmake --install $build --config Release --component licenses --prefix $output
 if ($LASTEXITCODE -ne 0) { throw 'Installing the OpenCV dependency notices failed.' }
 Push-Location -LiteralPath $output
 try {
