@@ -31,3 +31,13 @@ def read_rgb_frame(folder: Path, key: str, entry: dict) -> np.ndarray:
         if entry.get("shape") != [image.height, image.width, 3]:
             raise ValueError(f"{key} 图片尺寸与清单不一致")
         return np.array(image)
+
+
+def read_client_frame(folder: Path, key: str, shape: list | None = None) -> np.ndarray:
+    path = event_file(event_file(folder, "full"), f"{key}.jpg")
+    with Image.open(path) as image:
+        if image.format != "JPEG":
+            raise ValueError(f"{key} 完整画面格式错误")
+        if shape is not None and shape != [image.height, image.width, 3]:
+            raise ValueError(f"{key} 完整画面尺寸与清单不一致")
+        return np.asarray(image.convert("RGB"))

@@ -2,38 +2,11 @@
 
 一个面向《战争雷霆》陆战的独立小地图测距工具。按下游戏中的小队标记键后，程序识别小地图里的玩家位置和新增或移动的黄色感叹号，计算两者距离，并通过置顶透明提示显示结果。
 
-> 本项目是非官方第三方工具，与 Gaijin Entertainment 无关。实时测距通过游戏截图和本机 8111 地图接口工作。独立采集器可按需保存相同的地图资料供离线回放。
-
-## 边玩边收集离线测试数据
-
-**Windows 用户可以双击仓库根目录的 `record-with-map.cmd`。** 它会保存截图和本机地图资料，适合比较测距方案。`record.cmd` 关闭 8111 地图采样。两个入口默认均保存按键前后的完整游戏窗口和小地图，要仅保存小地图可运行 `.\record.cmd --roi-only`。启动器优先使用本机已构建的 `dist\WTMapRecorder.exe`，其次使用项目的 `.venv` 或当前 Python 环境。从新克隆的仓库使用时，需要先安装下面列出的源码依赖或自行构建采集器。
-
-1. 建议先双击 `check-capture.cmd`，回到机库或试车场，移动视角两三秒。预检最多等待 45 秒，保存两张完整游戏图和对应小地图。打开 `recordings\check-...\game-2.png` 和 `roi-2.png`，确认完整画面与小地图范围。预检只验证画面更新，无法自动判断地图界面是否正确。
-2. 使用窗口化或无边框模式。正式采集时照常点标即可。采集器读取已保存的显示器、截图区域和标记键；首次使用默认屏幕 0、右下角小地图和 `Ctrl+V`。每次事件的 `full\baseline.jpg`、`full\after-*.jpg` 是按键前后的原分辨率游戏客户区，同名 PNG 是从对应帧裁出的无损小地图。采集期间可以关闭原测距程序。
-3. 一局结束后回到采集器窗口，按 `Ctrl+C` 等它写完。把**整个批次目录**压缩即可交给开发者。可以留下连按、标记没有出现或原地重复点标的事件。无需现场报距离、重复演示或手工标注。若从未在游戏里确认过某个距离，开发者也不会将算法自己的读数当成真值。
-
-也可以在项目目录用命令行临时改绑定、显示器或区域，不会覆盖原配置。下面的数字仅是默认布局示例。
-
-```powershell
-.\record-with-map.cmd --hotkey middle
-.\record.cmd --hotkey F8 --screen 0 --roi 0.8074 0.6919 0.1871 0.3000
-```
-
-支持键盘组合键、鼠标中键 `middle`、侧键 `x1` 和 `x2`。目标采样间隔 80 ms，保存按键前 360 ms 至按键后 720 ms 内收到的新帧。通过 Windows Graphics Capture 捕获前台游戏窗口，指定的游戏窗口无法提供新帧时会提示，不会改截整个桌面。默认保存完整客户区序列和小地图序列；`--context-only` 每个事件只额外保留一张完整的 `context.png`，`--roi-only` 只保存小地图，更省磁盘。连续多次点标的小地图逐像素相同时会发出警告。偶尔一次静止的画面可能是有效的。地图模式还会保存本局底图、网格和本人位置快照，接口不可用时仍可保存截图。原图可包含聊天、队友名或其他 HUD，分享前请先查看。
-
-开发者收到文件后，可以用完整游戏画面检验自动定位，也可以用采集时裁出的小地图回放旧数据。
-
-```powershell
-python -m wtmd.replay ".\recordings" --full-frames --report full-frame-results.json
-python -m wtmd.replay ".\recordings" --report live-results.json
-python -m wtmd.game_map_check ".\recordings" --report grid-results.json
-```
-
-详见[离线回放、标注和误差统计](docs/offline-replay.md)、[参考项目与地图尺度实验](docs/map-research.md)及[代码审查和重构取舍](docs/design-review.md)。
+> 本项目是非官方第三方工具，与 Gaijin Entertainment 无关。实时测距通过游戏截图和本机 8111 地图接口工作。测距分支为 `dev/distance`。单独收集开发样本的工具见[采集器分支](https://github.com/ColmaLiu/WTMapDistance/tree/dev/recorder)。
 
 ## 功能
 
-- 可录制自定义小队标记键，默认是 `Ctrl+V`。
+- 可设置小队标记键，默认是 `Ctrl+V`。
 - 从完整游戏客户区自动找到陆战小地图的位置和大小，识别新增的黄色感叹号，并将 8111 本人位置与同帧小地图对齐。
 - 通过 8111 地图边界或网格步长换算米数，也可手动标定每格距离。
 - 提示框支持预览、拖动、缩放，并持久化位置和大小。
@@ -81,6 +54,16 @@ python app.py
 %LOCALAPPDATA%\WTMapDistance\config.json
 ```
 
+## 离线回放采集数据
+
+解压采集批次，保留事件目录和同批次 `maps/` 的相对位置。在测距项目目录运行以下命令，将输入路径改成实际位置。
+
+```powershell
+python -m wtmd.replay ".\recordings" --report replay-results.json
+```
+
+回放器逐事件识别格式。新版录像用完整游戏截图、帧时间和当时的 8111 资料自动定位小地图。旧版录像默认读取原有的小地图 PNG；对同时含完整画面序列的旧录像，加 `--full-frames` 可检验自动定位。报告包含选中帧、测距结果和识别失败原因。详见[回放与标注说明](docs/offline-replay.md)和[地图数据研究](docs/map-research.md)。
+
 ## 调试会话
 
 在“设置”中开启“保存每次标记的调试会话”后，每次有效的小队标记按键都会在以下目录创建一个独立会话。
@@ -113,15 +96,6 @@ python -s -m pytest -q tests
 ```
 
 ## 打包 Windows 可执行文件
-
-使用下面的命令构建独立采集器，输出为 `dist\WTMapRecorder.exe`。
-
-```powershell
-python -s -m PyInstaller --noconfirm WTMapRecorder.spec
-python scripts/package_recorder.py
-```
-
-第二条命令生成 `dist\WTMapRecorder-Windows-x64.zip`，内含双击启动器和简明使用说明。将压缩包完整解压到有写权限的目录即可在另一台 Windows x64 电脑上采集。
 
 在已安装项目依赖的环境中运行下面的命令，构建实时测距程序。
 

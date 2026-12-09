@@ -6,7 +6,7 @@ import pytest
 
 from wtmd.game_map_check import candidate_scale, compare_path, summarize
 from wtmd.models import AppConfig
-from wtmd.recorder_core import Event, Sample, save_event
+from legacy_recording import write_v1_event
 
 
 def test_offline_scale_comparison_uses_labeled_frame(tmp_path):
@@ -19,9 +19,9 @@ def test_offline_scale_comparison_uses_labeled_frame(tmp_path):
     cv2.circle(post, (240, 210), 10, (255, 220, 0), -1)
     cfg = AppConfig(manual_scale_m=200, manual_grid_px=50, force_manual_scale=True, force_manual_grid=True)
     data = {"status": "ok", "age_ms": 110, "map": {"grid_steps": [100, 100]}}
-    event = Event(1, 1.0, "2000-01-01T00:00:00Z", {"config": cfg.to_dict()},
-                  [Sample(.8, .81, bg)], [Sample(t, t + .01, post, data) for t in (1.15, 1.32, 1.58)])
-    folder = save_event(tmp_path, event)
+    frames = [("baseline", -195, bg)]
+    frames.extend((f"after-{i:02}", offset, post) for i, offset in enumerate((155, 325, 585)))
+    folder = write_v1_event(tmp_path, frames, config=cfg, telemetry=data)
     (folder / "labels.json").write_text(json.dumps({"marker": "present", "frame": "after-02", "distance_m": 470}))
     result = compare_path(tmp_path)
     row = result["events"][0]

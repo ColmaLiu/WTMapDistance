@@ -10,13 +10,9 @@
 
 本项目独立实现采样与比较，没有引入参考项目的源码、预缓存地图库或地图命名库。参考实现采用 [PolyForm Noncommercial 1.0.0](https://github.com/Fish-Fy/WTmonitorTerminal/blob/80a5b9d9439c2df85cd7425154ab0caf789eb777/LICENSE)。
 
-## 启用采样并检查结果
+## 解读 8111 采样
 
-```powershell
-python -m wtmd.recorder --telemetry
-```
-
-按标记键和截图的时间都使用本机单调时钟。采集器后台轮询固定的 `127.0.0.1:8111`。只请求 `/map_info.json`、`/map_obj.json` 和低频的 `/map.img`，不使用系统代理、不跟随重定向。未开启开关时不会启动这个采样器。
+运行实时测距时，程序后台从本机 `127.0.0.1:8111` 读取 `/map_info.json`、`/map_obj.json` 和低频更新的 `/map.img`。离线回放使用录制时随帧保存的资料。采集启动方式见[采集器分支](https://github.com/ColmaLiu/WTMapDistance/tree/dev/recorder)。
 
 - 每张源帧的 `trace.json → files → 帧名 → telemetry` 可包含 `map` 的边界、网格步长和版本，以及唯一、有效的 `player_xy`。位置是底图归一化坐标，记录只覆盖标记附近的截图。没有采集整局轨迹，也不会写入对象列表、聊天、昵称或其他玩家的位置。
 - `age_ms` 表示该帧与最近一次已完成的对象请求中点的时间差，`request_ms` 是对象请求耗时。游戏没有在这里提供服务器侧测量时间；两项数值都来自采集器。超过 1.5 秒的旧样本仅返回 `stale`，不沿用坐标。读取对象前后核对地图信息，变化时记录 `map_changed`。

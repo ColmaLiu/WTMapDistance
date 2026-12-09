@@ -7,7 +7,7 @@ import numpy as np
 
 from .map_registration import MapRegistration
 from .minimap_locator import MiniMapLocator, same_minimap_view
-from .recorder_core import Sample
+from .models import Sample
 
 Rect = tuple[int, int, int, int]
 

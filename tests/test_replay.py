@@ -8,12 +8,12 @@ from PIL import Image
 
 from scripts.replay_debug import analyze_session
 from wtmd.models import AppConfig
-from wtmd.recorder_core import Event, Sample, save_event
 from wtmd.replay import analyze_event, analyze_path, main, match_live_frames
+from legacy_recording import write_v1_event
 
 
 def _record(run: Path, number=1, marker=True):
-    """Actual recorder encoder, deterministic synthetic game HUD, no desktop."""
+    """Schema-1 recording with known player and marker positions."""
     before = np.full((480, 479, 3), 100, np.uint8)
     after = before.copy()
     yellow = (255, 220, 0)
@@ -23,10 +23,9 @@ def _record(run: Path, number=1, marker=True):
     if marker:
         cv2.circle(after, (240, 210), 13, yellow, -1)
     config = AppConfig(manual_scale_m=100, manual_grid_px=50, force_manual_scale=True, force_manual_grid=True)
-    event = Event(number, 10, "2000-01-01T00:00:00Z", {"config": config.to_dict()},
-                  [Sample(9.8, 9.81, before), Sample(9.9, 9.91, before)],
-                  [Sample(t, t + .01, after) for t in (10.11, 10.21, 10.34, 10.58)])
-    return save_event(run, event)
+    frames = [("before-00", -195, before), ("baseline", -95, before)]
+    frames.extend((f"after-{i:02}", offset, after) for i, offset in enumerate((115, 215, 345, 585)))
+    return write_v1_event(run, frames, number=number, config=config)
 
 
 def _write(folder, name, data):
@@ -37,7 +36,7 @@ def _trace(folder):
     return json.loads((folder / "trace.json").read_text(encoding="utf-8"))
 
 
-def test_real_encoder_to_replay_and_label_metrics(tmp_path):
+def test_v1_replay_and_label_metrics(tmp_path):
     folder = _record(tmp_path)
     _write(folder, "labels.json", {"marker": "present", "frame": "after-02",
                                    "marker_xy": [240, 210], "player_xy": [105, 107], "distance_m": 340})

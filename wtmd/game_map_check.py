@@ -16,7 +16,7 @@ from .game_map import _number, _pair, load_recorded_map
 from .measurement import inspect_scale, measure_marker
 from .models import AppConfig, MarkerCandidate
 from .replay import analyze_path
-from .replay_io import event_file, read_json_object, read_rgb_frame
+from .replay_io import event_file, read_client_frame, read_json_object, read_rgb_frame
 
 
 def candidate_scale(telemetry, grid_px):
@@ -59,7 +59,14 @@ def _compare(folder: Path, replay: dict) -> dict:
         return {**row, "reason": "no_marker"}
     trace = read_json_object(event_file(folder, "trace.json"))
     entry = trace["files"][key]
-    frame = read_rgb_frame(folder, key, entry)
+    if replay.get("input_source") == "full_client_jpeg":
+        full = read_client_frame(folder, key, entry["shape"])
+        x, y, width, height = replay["localization"][key]["crop_xywh"]
+        frame = full[y:y + height, x:x + width]
+        config = AppConfig()
+    else:
+        frame = read_rgb_frame(folder, key, entry)
+        config = AppConfig.from_dict(trace["context"]["config"])
     errors = evaluation.get("errors", {})
     point_errors = {name: errors[name] for name in ("marker_xy", "player_xy") if name in errors}
     if point_errors:
@@ -68,7 +75,6 @@ def _compare(folder: Path, replay: dict) -> dict:
         row.update(point_errors_px=point_errors, point_tolerance_px=tolerance)
         if any(error is None or error > tolerance for error in point_errors.values()):
             return {**row, "reason": "point_label_mismatch"}
-    config = AppConfig.from_dict(trace["context"]["config"])
     snap = entry.get("telemetry")
     measured = replay["measurement"] if key == replay["selected_frame"] else measure_marker(
         frame, MarkerCandidate(**obs["selected"]), config, telemetry=snap, map_rgb=load_recorded_map(folder, snap))

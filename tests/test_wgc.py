@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from wtmd.models import AppConfig
-from wtmd.recorder_win import GameScreen, NoNewFrame, Target, Unavailable, WindowAPI
+from wtmd.models import AppConfig, MapRoi
+from wtmd.game_capture import GameScreen, NoNewFrame, Target, Unavailable, WindowAPI
 from wtmd.wgc import NoFrameYet, WindowFrames
 
 
@@ -44,26 +44,74 @@ def test_framed_window_crops_relative_to_client_in_physical_pixels(monkeypatch):
     game = GameScreen(AppConfig(), api)
     monkeypatch.setattr(game, "target", lambda: t)
     monkeypatch.setattr(game, "_read", lambda _: (bgra, 5.0))
-    sample = game.grab(t, include_client=True)
+    sample = game.grab(t)
     assert sample.start == sample.end == 5.0
-    assert sample.client_rgb.shape == (60, 80, 3)
-    assert sample.client_rgb[0, 0].tolist() == [255, 0, 0]
-    assert np.all(sample.rgb == [80, 150, 200])
-    assert np.array_equal(sample.rgb, sample.client_rgb[6:30, 3:21])
-    assert not np.shares_memory(sample.rgb, sample.client_rgb)
-    assert game.grab(t).client_rgb is None
-    game.full_client = True
-    full_sample = game.grab(t)
-    assert full_sample.start == full_sample.end == sample.start
-    assert np.array_equal(full_sample.rgb, sample.client_rgb)
+    assert sample.rgb.shape == (60, 80, 3)
+    assert sample.rgb[0, 0].tolist() == [255, 0, 0]
+    x, y, w, h = t.roi_px
+    assert np.all(sample.rgb[y:y+h, x:x+w] == [80, 150, 200])
     with pytest.raises(Unavailable):
         game._client_image(bgra[:-1], t)
 
 
+@pytest.mark.parametrize("focus_changed_at,grabs", [(0, 0), (1, 1)])
+def test_grab_discards_on_focus_change(monkeypatch, focus_changed_at, grabs):
+    t = Target((10, 100), (0, 0, 200, 200), (40, 40, 20, 20), (200, 200), 1.)
+    changed = Target((20, 200), (0, 0, 200, 200), (40, 40, 20, 20), (200, 200), 1.)
+    game = GameScreen(AppConfig(), None)
+    queried = iter([changed] if focus_changed_at == 0 else [t, changed])
+    monkeypatch.setattr(game, "target", lambda: next(queried))
+    calls = []
+    def read(target):
+        calls.append(target)
+        return None, 1.0
+    monkeypatch.setattr(game, "_read", read)
+    with pytest.raises(Unavailable):
+        game.grab(t)
+    assert calls == [t] * grabs
+
+
+def test_non_game_has_no_capture_target():
+    game = GameScreen(AppConfig(), SimpleNamespace(game=lambda: None))
+    with pytest.raises(Unavailable):
+        game.target()
+
+
+@pytest.mark.parametrize("x0,client_x,client_w,expected", [
+    (-1920, -1920, 1920, (800, 480, 320, 160)),  # secondary display, 150% DPI
+    (-1920, -1770, 1770, (700, 480, 320, 160)),  # windowed, game starts 150 px right
+    (-1920, -1920, 900, None),                    # screen ROI would include the desktop
+    (0, -1920, 1920, None),                       # index selects a different monitor
+])
+def test_game_client_bounds_and_monitor_dpi(monkeypatch, x0, client_x, client_w, expected):
+    def info(h, ptr):
+        ptr._obj.area.left, ptr._obj.area.top = -1920, 0
+        ptr._obj.area.right, ptr._obj.area.bottom = 0, 1200
+        return True
+
+    def rect(h, ptr):
+        ptr._obj.right, ptr._obj.bottom = client_w, 1200
+        return True
+
+    def origin(h, ptr):
+        ptr._obj.x, ptr._obj.y = client_x, 0
+        return True
+
+    api = SimpleNamespace(game=lambda: (1, 2), monitor=lambda *_: 3, info=info, rect=rect, origin=origin)
+    geo = SimpleNamespace(x=lambda: x0, y=lambda: 0, width=lambda: 1280, height=lambda: 800)
+    screen = SimpleNamespace(geometry=lambda: geo, devicePixelRatio=lambda: 1.5)
+    game = GameScreen(AppConfig(map_roi=MapRoi(.625, .6, .25, .2)), api)
+    monkeypatch.setattr(game, "screen", lambda: screen)
+    if expected:
+        assert game.target().rect_dip == expected
+    else:
+        target = game.target()
+        assert target.client == (client_x, 0, client_w, 1200) and target.roi_px == (0, 0, 0, 0)
+
+
 @pytest.mark.skipif(os.name != "nt" or os.getenv("WTMD_TEST_WGC") != "1",
                     reason="requires an interactive Windows desktop and D3D11")
-@pytest.mark.parametrize("full_client", [False, True])
-def test_native_wgc_tracks_a_changing_direct3d_window(monkeypatch, full_client):
+def test_native_wgc_tracks_a_changing_direct3d_window(monkeypatch):
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QColor, QGuiApplication
     from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
@@ -72,7 +120,7 @@ def test_native_wgc_tracks_a_changing_direct3d_window(monkeypatch, full_client):
     QQuickWindow.setGraphicsApi(QSGRendererInterface.GraphicsApi.Direct3D11)
     window = QQuickWindow()
     window.setFlags(Qt.WindowType.Window | Qt.WindowType.WindowDoesNotAcceptFocus)
-    window.setTitle("WTMapRecorder WGC check")
+    window.setTitle("WTMapDistance WGC check")
     window.resize(320, 200)
     window.show()
     app.processEvents()
@@ -81,10 +129,9 @@ def test_native_wgc_tracks_a_changing_direct3d_window(monkeypatch, full_client):
     rect, origin = wintypes.RECT(), wintypes.POINT()
     assert api.rect(hwnd, ctypes.byref(rect)) and api.origin(hwnd, ctypes.byref(origin))
     dpr = window.devicePixelRatio()
-    region = (0, 0, 0, 0) if full_client else (48, 30, 60, 40)
     t = Target((hwnd, os.getpid()), (origin.x, origin.y, rect.right, rect.bottom),
-               region, (rect.right, rect.bottom), dpr)
-    game = GameScreen(AppConfig(), api, full_client=full_client)
+               (0, 0, 0, 0), (rect.right, rect.bottom), dpr)
+    game = GameScreen(AppConfig(), api)
     # The fixture passes only this process's freshly created window handle.
     monkeypatch.setattr(game, "target", lambda: t)
     stamps = []
@@ -101,17 +148,13 @@ def test_native_wgc_tracks_a_changing_direct3d_window(monkeypatch, full_client):
                 window.requestUpdate()
                 app.processEvents()
                 try:
-                    sample = game.grab(t, include_client=True)
+                    sample = game.grab(t)
                 except NoNewFrame:
                     # Live captures are timer driven. Let the render thread
                     # present before polling the nonblocking full-client path.
                     sleep(.016)
                     continue
-                if full_client:
-                    assert sample.rgb.shape == (rect.bottom, rect.right, 3)
-                else:
-                    x, y, w, h = t.roi_px
-                    assert np.array_equal(sample.rgb, sample.client_rgb[y:y+h, x:x+w])
+                assert sample.rgb.shape == (rect.bottom, rect.right, 3)
                 h, w = sample.rgb.shape[:2]
                 center = sample.rgb[h//2, w//2].astype(int)
                 latest = center.tolist()

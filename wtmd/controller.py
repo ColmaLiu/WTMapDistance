@@ -23,6 +23,7 @@ from .detection import (
     detect_marker_candidates,
     yellow_mask,
 )
+from .game_capture import GameScreen, Unavailable, WindowAPI
 from .game_map import GameMapSampler
 from .hotkey import HotkeyListener, hotkey_to_qt_sequence, validate_hotkey
 from .live_minimap import LiveFrame, crop, locate_frame, prepare_event
@@ -36,12 +37,11 @@ from .models import (
     DistanceResult,
     MapRoi,
     MarkerCandidate,
+    Sample,
     format_distance,
 )
 from .overlay import DistanceOverlay, OverlayEditor
 from .platform_win import foreground_process, is_war_thunder_foreground
-from .recorder_core import Sample
-from .recorder_win import GameScreen, Unavailable, WindowAPI
 
 
 class ApplicationController(QObject):
@@ -193,7 +193,7 @@ class ApplicationController(QObject):
             game = self._game_screen
             if game is None or (game.config.screen_index, game.config.map_roi) != (live.screen_index, live.map_roi):
                 self._release_game_capture()
-                game = self._game_screen = GameScreen(live, self._window_api, full_client=True)
+                game = self._game_screen = GameScreen(live, self._window_api)
             try:
                 target = game.target()
                 frame = LiveFrame(game.grab(target), target, target.roi_px if target.roi_px[2] else None)

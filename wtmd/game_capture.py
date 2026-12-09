@@ -1,4 +1,4 @@
-"""Limit each grab to a verified foreground War Thunder window on the chosen screen."""
+"""Capture the foreground War Thunder client and locate the optional fallback region."""
 from __future__ import annotations
 
 import ctypes as C
@@ -7,8 +7,7 @@ from dataclasses import dataclass
 from math import floor
 from pathlib import PureWindowsPath
 
-from .models import AppConfig
-from .recorder_core import Sample
+from .models import AppConfig, Sample
 from .wgc import NoFrameYet, WindowFrames
 
 
@@ -93,16 +92,9 @@ class Target:
     def roi_px(self):
         return tuple(_native_px(n, self.dpr) for n in self.rect_dip)
 
-    def metadata(self):
-        return {"screen_size_px": self.screen_px, "device_pixel_ratio": self.dpr,
-                "window_size_px": self.client[2:], "window_roi_dip": self.rect_dip,
-                "window_roi_px": self.roi_px, "backend": "windows-graphics-capture"}
-
-
 class GameScreen:
-    def __init__(self, config: AppConfig, api: WindowAPI, *, full_client=False):
+    def __init__(self, config: AppConfig, api: WindowAPI):
         self.config, self.api = config, api
-        self.full_client = full_client
         self._frames = None
         self._active_target = None
 
@@ -115,9 +107,9 @@ class GameScreen:
     def screen(self):
         from PySide6.QtGui import QGuiApplication
         screens = QGuiApplication.screens()
-        if not 0 <= self.config.screen_index < len(screens):
-            raise Unavailable("屏幕编号不存在，请核对 --screen")
-        return screens[self.config.screen_index]
+        if 0 <= self.config.screen_index < len(screens):
+            return screens[self.config.screen_index]
+        return None
 
     def target(self) -> Target:
         api, roi = self.api, self.config.map_roi
@@ -136,32 +128,22 @@ class GameScreen:
         client_px = (origin.x, origin.y, client.right, client.bottom)
         if client.right <= 0 or client.bottom <= 0:
             raise Unavailable("游戏客户区没有可用画面")
-        try:
-            screen = self.screen()
-        except Unavailable:
-            if self.full_client:
-                return Target(identity, client_px, (0, 0, 0, 0), (width, height), 1.)
-            raise
+        screen = self.screen()
+        if screen is None:
+            return Target(identity, client_px, (0, 0, 0, 0), (width, height), 1.)
         geo, dpr = screen.geometry(), screen.devicePixelRatio()
         # On Windows Qt scales screen sizes, but keeps their native desktop origins.
         if ((geo.x(), geo.y()) != (m.left, m.top) or
                 abs(geo.width() * dpr - width) > 2 or abs(geo.height() * dpr - height) > 2):
-            if self.full_client:
-                return Target(identity, client_px, (0, 0, 0, 0), (width, height), 1.)
-            raise Unavailable("游戏与设置的屏幕不一致，请核对 --screen")
-        # Ratios use the same screen-space convention as the overlay. Convert
-        # to client-relative DIPs since Qt's grabWindow takes logical pixels.
+            return Target(identity, client_px, (0, 0, 0, 0), (width, height), 1.)
+        # The configured fallback uses the same screen-space ratios as the overlay.
         x = round(geo.width() * roi.x_ratio + (m.left - origin.x) / dpr)
         y = round(geo.height() * roi.y_ratio + (m.top - origin.y) / dpr)
         w, h = round(geo.width() * roi.width_ratio), round(geo.height() * roi.height_ratio)
         if (w < 1 or h < 1 or min(x, y) < 0 or
                 _native_px(x, dpr) + _native_px(w, dpr) > client.right or
                 _native_px(y, dpr) + _native_px(h, dpr) > client.bottom):
-            if not self.full_client:
-                raise Unavailable("配置的小地图区域超出游戏客户区，请核对 --roi 或使用无边框窗口")
             x = y = w = h = 0
-        if not self.full_client and w * h * dpr**2 > 2_100_000:
-            raise Unavailable("小地图选区超过 210 万像素，请缩小 --roi")
         return Target(identity, client_px, (x, y, w, h), (width, height), dpr)
 
     def _read(self, target):
@@ -169,7 +151,7 @@ class GameScreen:
             self.close()
             self._frames = WindowFrames(target.identity[0])
             self._active_target = target
-        return self._frames.next(timeout=0) if self.full_client else self._frames.next()
+        return self._frames.next(timeout=0)
 
     def _client_image(self, frame, target):
         cx, cy, cw, ch = target.client
@@ -183,7 +165,7 @@ class GameScreen:
                 return frame[dy:dy + ch, dx:dx + cw]
         raise Unavailable(f"捕获画面 {w}×{h} 与游戏客户区 {cw}×{ch} 无法对齐，请使用无边框窗口")
 
-    def grab(self, target: Target, *, include_client=False) -> Sample:
+    def grab(self, target: Target) -> Sample:
         import cv2
 
         if self.target() != target:
@@ -200,11 +182,4 @@ class GameScreen:
         if self.target() != target:
             raise Unavailable("截图期间游戏窗口发生变化")
         client = self._client_image(frame, target)
-        if self.full_client:
-            return Sample(observed, observed, cv2.cvtColor(client, cv2.COLOR_BGRA2RGB))
-        x, y, w, h = target.roi_px
-        roi = cv2.cvtColor(client[y:y+h, x:x+w], cv2.COLOR_BGRA2RGB)
-        sample = Sample(observed, observed, roi)
-        if include_client:
-            sample.client_rgb = cv2.cvtColor(client, cv2.COLOR_BGRA2RGB)
-        return sample
+        return Sample(observed, observed, cv2.cvtColor(client, cv2.COLOR_BGRA2RGB))

@@ -4,6 +4,18 @@ from dataclasses import asdict, dataclass
 from math import hypot
 from typing import Any
 
+import numpy as np
+
+
+@dataclass(slots=True)
+class Sample:
+    """One RGB frame with monotonic capture times and matching game telemetry."""
+
+    start: float
+    end: float
+    rgb: np.ndarray
+    telemetry: dict | None = None
+
 
 @dataclass(slots=True)
 class MapRoi:

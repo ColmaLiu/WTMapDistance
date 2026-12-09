@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -34,7 +35,7 @@ def _number(value: object, name: str) -> float:
     return float(value)
 
 
-def _evaluate(label: dict, report: dict, post: dict, measure_frame) -> dict:
+def _evaluate(label: dict, report: dict, post: dict, measure_frame, *, client_pixels: bool = False) -> dict:
     expectation = label.get("marker")
     if expectation not in ("present", "absent", "unsure"):
         raise ValueError("labels.json 的 marker 应为 present、absent 或 unsure")
@@ -57,7 +58,8 @@ def _evaluate(label: dict, report: dict, post: dict, measure_frame) -> dict:
     height, width, _ = post[key]["shape"]
     for field in sorted(fields):
         expected = label[field]
-        observed = measured.get(field)
+        observed_field = field.replace("_xy", "_client_xy") if client_pixels else field
+        observed = measured.get(observed_field)
         if field == "distance_m":
             expected = _number(expected, field)
             if expected < 0:
@@ -99,8 +101,10 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None,
     if mode not in ("live", "all"):
         raise ValueError("回放模式需要为 live 或 all")
     trace = read_json_object(event_file(folder, "trace.json"))
-    if trace.get("schema_version") != 1 or trace.get("session_kind") != "recording":
-        raise ValueError("需要 v1 采集事件；旧版调试记录请使用 scripts/replay_debug.py")
+    version = trace.get("schema_version")
+    if type(version) is not int or version not in (1, 2) or trace.get("session_kind") != "recording":
+        raise ValueError("需要 v1 或 v2 采集事件，调试记录请使用 scripts/replay_debug.py")
+    full_frames = full_frames or version == 2
     status = trace.get("status")
     if status not in ("complete", "partial"):
         raise ValueError(f"未知的采集状态 {status!r}")
@@ -141,21 +145,27 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None,
             if full.format != "PNG" or full.mode != "RGB" or client.get("shape") != [full.height, full.width, 3]:
                 raise ValueError("整窗截图的尺寸或格式与记录不一致")
         report["client_context"] = client
-    manifest = trace.get("full_frames", {})
-    if "full_frames" in trace:
+    manifest = files if version == 2 else trace.get("full_frames", {})
+    if version == 2 or "full_frames" in trace:
         if not isinstance(manifest, dict):
             raise ValueError("整窗画面序列记录格式错误")
         full_dir = event_file(folder, "full")
         for key, entry in manifest.items():
             if (key not in files or not isinstance(entry, dict) or entry.get("path") != f"full/{key}.jpg"
                     or entry.get("offset_ms") != offsets[key]):
-                raise ValueError("整窗画面序列与小地图帧记录不一致")
+                raise ValueError("整窗画面序列与帧记录不一致")
+            if version == 2:
+                shape = entry.get("shape")
+                if (not isinstance(shape, list) or len(shape) != 3 or shape[2] != 3
+                        or any(type(n) is not int or n <= 0 for n in shape)):
+                    raise ValueError(f"{key} 缺少有效的完整画面尺寸")
             if not full_frames:  # The whole-window reader decodes the JPEG below.
                 with Image.open(event_file(full_dir, f"{key}.jpg")) as full:
                     if full.format != "JPEG":
                         raise ValueError("整窗画面序列的图片格式错误")
-        report["full_frames"] = manifest
-    if status == "complete":
+        report["full_frames"] = {key: {"path": item["path"], "offset_ms": offsets[key]}
+                                 for key, item in manifest.items()}
+    if version == 1 and status == "complete":
         if not full_frames and context.get("image_mode") == "context" and client is None:
             raise ValueError("单张整窗模式缺少 context.png 记录")
         if context.get("image_mode") == "full" and set(trace.get("full_frames", {})) != set(files):
@@ -244,24 +254,32 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None,
     # Keep incomplete/black captures visible without treating them as
     # recognition failures or allowing them to inflate true negatives.
     quality = report["image_quality"] = stats.report()
-    # New traces record cross-event evidence. Recompute the digest first so
-    # replaced PNGs cannot inherit a stale warning from the trace.
-    recorded_quality = {} if full_frames else trace.get("image_quality") or {}
-    if (quality["static_roi_sha256"] and recorded_quality.get("static_roi_sha256") == quality["static_roi_sha256"]
-            and recorded_quality.get("repeated_across_events") is True):
-        quality["repeated_across_events"] = True
-    timing_ok = (status == "complete" or
-                 ((full_frames or quality["repeated_across_events"]) and trace.get("capture_status") == "complete"))
+    recorded_quality = trace.get("image_quality") or {}
+    if quality["static_roi_sha256"] and recorded_quality.get("repeated_across_events") is True:
+        if version == 2:
+            # v2 fingerprints the archived JPEG bytes. Verify before attributing a
+            # recorder warning to the current images, which may have been replaced.
+            digest = recorded_quality.get("static_frame_sha256")
+            full_dir = event_file(folder, "full")
+            quality["repeated_across_events"] = bool(digest) and all(
+                hashlib.sha256(event_file(full_dir, f"{key}.jpg").read_bytes()).hexdigest() == digest
+                for key in keys
+            )
+        elif not full_frames:
+            quality["repeated_across_events"] = recorded_quality.get("static_roi_sha256") == quality["static_roi_sha256"]
+    ignore_v1_roi_warning = version == 1 and full_frames
+    timing_ok = status == "complete" or (trace.get("capture_status") == "complete"
+                                          and (ignore_v1_roi_warning or quality["repeated_across_events"]))
     report["eligible"] = (timing_ok and baseline is not None and bool(by_key)
                           and not report["black_frames"] and (mode == "all" or all(slots.values())))
     report["gameplay_verified"] = False
-    label_path = None if full_frames else event_file(folder, "labels.json")
+    label_path = event_file(folder, "labels.json") if version == 2 or not full_frames else None
     if label_path is not None and label_path.is_file():
         label = read_json_object(label_path)
         if type(label.get("gameplay_verified", False)) is not bool:
             raise ValueError("gameplay_verified 必须为布尔值")
         report["gameplay_verified"] = label.get("gameplay_verified", False)
-        report["evaluation"] = _evaluate(label, report, post, measure_frame)
+        report["evaluation"] = _evaluate(label, report, post, measure_frame, client_pixels=version == 2)
         reference = report["evaluation"]["reference_frame"]
         if reference:
             report["evaluation"]["reference_in_window"] = mode == "all" or reference in slots.values()
@@ -338,7 +356,7 @@ def analyze_path(root: Path, mode: str = "live", *, full_frames: bool = False) -
         raise ValueError("目录内没有采集事件")
     events = []
     registrar = MapRegistrar()
-    locator = MiniMapLocator() if full_frames else None
+    locator = MiniMapLocator()
     for folder in folders:
         try:
             event = analyze_event(folder, mode, registration_cache=registrar,
@@ -384,7 +402,7 @@ def main(argv=None) -> int:
     parser.add_argument("--mode", choices=("live", "all"), default="live",
                         help="默认按实时界面的 120/220/350 ms 取帧；all 使用录制全窗口")
     parser.add_argument("--full-frames", action="store_true",
-                        help="从 full/ 内的完整游戏截图与对应 8111 底图重新定位小地图并自动测距")
+                        help="对 v1 录像也使用完整游戏截图与 8111 底图自动定位（v2 总是使用完整画面）")
     parser.add_argument("--report", type=Path, help="保存完整 UTF-8 JSON 到一个新文件，终端只显示汇总")
     parser.add_argument("--sheet", type=Path, help="为单个事件生成按时间排列的 PNG 总览，保留原图")
     args = parser.parse_args(argv)

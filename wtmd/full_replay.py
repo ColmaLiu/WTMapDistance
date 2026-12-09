@@ -4,13 +4,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
-from PIL import Image
-
 from .game_map import load_recorded_map
 from .map_registration import MapRegistration
 from .minimap_locator import same_minimap_view
-from .replay_io import event_file
+from .replay_io import read_client_frame
 
 
 @dataclass
@@ -30,7 +27,6 @@ def _same_view(reference, box, full_size, snap, transform):
 class FullFrameReplay:
     def __init__(self, folder: Path, manifest: dict, locator):
         self.folder = folder
-        self.full_dir = event_file(folder, "full")
         self.manifest = manifest
         self.locator = locator
         self.reference: _Reference | None = None
@@ -43,18 +39,16 @@ class FullFrameReplay:
         info = self.frames.setdefault(key, {"status": "no_full_frame"})
         if key not in self.manifest:
             return None
+        frame = self.manifest[key]
+        info["path"] = frame["path"]
+        full = read_client_frame(self.folder, key, frame.get("shape"))
+        full_size = (full.shape[1], full.shape[0])
         snap = entry.get("telemetry")
         rgb = load_recorded_map(self.folder, snap)
-        info["path"] = self.manifest[key]["path"]
         if rgb is None:
             info["status"] = "no_verified_map"
             return None
         digest = info["map_image_sha256"] = snap["map_image_sha256"]
-        with Image.open(event_file(self.full_dir, f"{key}.jpg")) as image:
-            if image.format != "JPEG":
-                raise ValueError(f"{key} 完整画面格式错误")
-            full_size = image.size
-            full = np.asarray(image.convert("RGB"))
         if prior is None:
             box = self.locator.locate(full, rgb, digest)
             fit = self.locator.registration

@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from wtmd.game_map_check import _compare
 from wtmd.map_registration import MapRegistration
 from wtmd.replay import analyze_event
 
@@ -105,3 +106,44 @@ def test_full_frames_reject_tampered_map_before_localization(tmp_path):
     event = analyze_event(folder, full_frames=True, locator=locator)
     assert locator.calls == 0 and event["outcome"] == "no_baseline"
     assert all(frame["status"] == "no_verified_map" for frame in event["localization"].values())
+
+
+def _native_full_recording(tmp_path):
+    folder = _recording(tmp_path)
+    path = folder / "trace.json"
+    trace = json.loads(path.read_text(encoding="utf-8"))
+    trace.update(schema_version=2, context={"image_mode": "full"})
+    manifest = trace.pop("full_frames")
+    for key, frame in trace["files"].items():
+        frame.update(path=manifest[key]["path"], shape=[520, 640, 3])
+    path.write_text(json.dumps(trace), encoding="utf-8")
+    return folder
+
+
+def test_native_full_recording_auto_selects_full_frames_and_scores_client_coordinates(tmp_path):
+    folder = _native_full_recording(tmp_path)
+    label = {"marker": "present", "frame": "after-00", "marker_xy": [420, 260],
+             "player_xy": [340, 260], "distance_m": 80}
+    (folder / "labels.json").write_text(json.dumps(label), encoding="utf-8")
+    report = analyze_event(folder, locator=_Locator(), registration_cache=_Registrar())
+    assert report["eligible"] and report["input_source"] == "full_client_jpeg"
+    assert report["selected_frame"] == "after-00" and report["evaluation"]["event_presence"] == "tp"
+    assert all(error < 1 for error in report["evaluation"]["errors"].values())
+    comparison = _compare(folder, dict(report, folder="."))
+    assert comparison["expected_m"] == 80 and comparison["reason"] == "no_grid_steps"
+    assert not list(folder.glob("*.png"))
+
+
+@pytest.mark.parametrize(("patch", "error"), [
+    ({"shape": [519, 640, 3]}, "尺寸与清单不一致"),
+    ({"shape": None}, "完整画面尺寸"),
+    ({"path": "../baseline.jpg"}, "帧记录不一致"),
+])
+def test_native_manifest_checks_the_actual_full_jpeg_even_without_telemetry(tmp_path, patch, error):
+    folder = _native_full_recording(tmp_path)
+    path = folder / "trace.json"
+    trace = json.loads(path.read_text(encoding="utf-8"))
+    trace["files"]["baseline"].update(telemetry=None, **patch)
+    path.write_text(json.dumps(trace), encoding="utf-8")
+    with pytest.raises(ValueError, match=error):
+        analyze_event(folder)
