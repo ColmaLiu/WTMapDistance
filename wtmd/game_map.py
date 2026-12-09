@@ -6,7 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
-from http.client import HTTPConnection, HTTPException
+from http.client import HTTPConnection, HTTPException, RemoteDisconnected
 from io import BytesIO
 import json
 import math
@@ -24,39 +24,62 @@ class _Unavailable(Exception):
     """Reasons are fixed strings safe to save in a dataset."""
 
 
-def _local_get(path: str, limit: int) -> bytes:
-    # No proxy settings, redirects, remote hosts, auth headers or request body.
-    conn = HTTPConnection("127.0.0.1", 8111, timeout=1.0)
-    deadline = time.monotonic() + 1.5
-    try:
-        conn.request("GET", path)
-        response = conn.getresponse()
-        if response.status != 200:
-            raise _Unavailable("http_error")
-        if response.length is not None and response.length > limit:
-            raise _Unavailable("oversized")
-        data = bytearray()
-        while len(data) <= limit:
-            if time.monotonic() > deadline:
-                raise _Unavailable("timeout")
-            block = response.read1(min(65536, limit + 1 - len(data)))
-            if not block:
-                if response.length:
-                    raise _Unavailable("incomplete")
-                return bytes(data)
-            data.extend(block)
-        raise _Unavailable("oversized")
-    except (OSError, HTTPException) as exc:
-        raise _Unavailable("connection_error") from exc
-    finally:
-        conn.close()
+class _LocalMapClient:
+    """One worker owns this connection. HTTPConnection reconnects after close()."""
 
+    def __init__(self):
+        self.connection = HTTPConnection("127.0.0.1", 8111, timeout=1.0)
 
-def _json(path: str):
-    try:
-        return json.loads(_local_get(path, 512 * 1024))
-    except (ValueError, UnicodeError, RecursionError) as exc:
-        raise _Unavailable("bad_json") from exc
+    def close(self):
+        self.connection.close()
+
+    def _response(self, path):
+        self.connection.request("GET", path, headers={"Connection": "keep-alive"})
+        return self.connection.getresponse()
+
+    def get(self, path: str, limit: int) -> bytes:
+        deadline = time.monotonic() + 1.5
+        reused = self.connection.sock is not None
+        try:
+            try:
+                response = self._response(path)
+            except (RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+                # The server may have already retired a previously idle socket.
+                if not reused:
+                    raise
+                self.close()
+                response = self._response(path)
+            with response:
+                if response.status != 200:
+                    raise _Unavailable("http_error")
+                if response.length is not None and response.length > limit:
+                    raise _Unavailable("oversized")
+                data = bytearray()
+                while len(data) <= limit:
+                    if time.monotonic() > deadline:
+                        raise _Unavailable("timeout")
+                    block = response.read1(min(65536, limit + 1 - len(data)))
+                    if not block:
+                        if response.length:
+                            raise _Unavailable("incomplete")
+                        return bytes(data)
+                    data.extend(block)
+                raise _Unavailable("oversized")
+        except _Unavailable:
+            self.close()
+            raise
+        except (OSError, HTTPException) as exc:
+            self.close()
+            raise _Unavailable("connection_error") from exc
+
+    def json(self, path: str):
+        data = self.get(path, 512 * 1024)
+        if not data:
+            raise _Unavailable("empty_body")
+        try:
+            return json.loads(data)
+        except (ValueError, UnicodeError, RecursionError) as exc:
+            raise _Unavailable("bad_json") from exc
 
 
 def _number(value) -> bool:
@@ -67,8 +90,7 @@ def _pair(value) -> bool:
     return isinstance(value, list) and len(value) == 2 and all(_number(v) for v in value)
 
 
-def _map_info() -> dict:
-    raw = _json("/map_info.json")
+def _map_info(raw) -> dict:
     if not isinstance(raw, dict) or raw.get("valid") is not True:
         raise _Unavailable("no_active_map")
     info = {k: raw[k] for k in ("map_min", "map_max", "grid_steps", "grid_size", "grid_zero")
@@ -86,14 +108,23 @@ def _map_info() -> dict:
 
 
 def _player(raw):
+    if isinstance(raw, dict):
+        if raw.get("valid") is False:
+            raise _Unavailable("objects_unavailable")
+        raw = raw.get("objects")
     if not isinstance(raw, list):
         raise _Unavailable("bad_objects")
     found = [o for o in raw if isinstance(o, dict) and str(o.get("icon", "")).casefold() == "player"]
     if len(found) == 1:
         xy = [found[0].get("x"), found[0].get("y")]
         if _pair(xy) and all(0 <= v <= 1 for v in xy):
-            return xy
-    return None
+            # The type belongs to the unique local object. Map-wide hud_type
+            # cannot distinguish a tank from its scout drone.
+            kind = found[0].get("type")
+            if not isinstance(kind, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,48}", kind):
+                kind = None
+            return xy, kind
+    return None, None
 
 
 def _decode_image(data: bytes, formats: tuple[str, ...]) -> Image.Image:
@@ -180,11 +211,12 @@ class _MapImage:
 class GameMapSampler:
     """Read-only snapshots of recent 8111 samples. No requests before start()."""
 
-    def __init__(self, map_dir: Path | None = None, *, poll_interval: float = 0.4):
+    def __init__(self, map_dir: Path | None = None, *, poll_interval: float = 1 / 8):
         if not math.isfinite(poll_interval) or poll_interval <= 0:
             raise ValueError("poll_interval must be positive")
         self._directory = map_dir
         self._poll_interval = poll_interval
+        self._client = _LocalMapClient()
         self._stop = Event()
         self._lock = Lock()
         self._history = deque(maxlen=32)
@@ -205,6 +237,8 @@ class GameMapSampler:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=3.0)
+        else:
+            self._client.close()
 
     def snapshot(self, at: float) -> dict:
         """Return the last completed observation at or before monotonic time at."""
@@ -241,29 +275,53 @@ class GameMapSampler:
             return False
 
     def _run(self):
-        while not self._stop.is_set():
-            self._poll()
-            self._stop.wait(self._poll_interval)
+        next_poll = time.monotonic()
+        try:
+            while not self._stop.is_set():
+                self._poll()
+                now = time.monotonic()
+                if self._geometry is None:
+                    next_poll = now + 0.4
+                else:
+                    next_poll += self._poll_interval
+                    if next_poll < now:
+                        missed = math.ceil((now - next_poll) / self._poll_interval)
+                        next_poll += missed * self._poll_interval
+                self._stop.wait(max(0, next_poll - now))
+        finally:
+            self._client.close()
+
+    def _read_info(self):
+        return _map_info(self._client.json("/map_info.json"))
 
     def _poll(self):
         try:
-            info = _map_info()
+            # The last successful post-request map check is also the first
+            # bound on this object request. Discard the sample on any change.
+            info = self._geometry or self._read_info()
             if self._stop.is_set():
                 return
             start = time.monotonic()
-            player = _player(_json("/map_obj.json"))
+            player_error = None
+            try:
+                player, kind = _player(self._client.json("/map_obj.json"))
+            except _Unavailable as exc:
+                player, kind = None, None
+                player_error = str(exc)
             end = time.monotonic()
             if self._stop.is_set():
                 return
-            if _map_info() != info:
+            if self._read_info() != info:
                 raise _Unavailable("map_changed")
             if info != self._geometry:
                 self._reset_map(info)
             observed = (start + end) / 2
             sample = {"status": "ok" if player is not None else "no_player",
-                      "map": info, "player_xy": player,
+                      "map": info, "player_xy": player, "player_object_type": kind,
                       "request_ms": round((end - start) * 1000),
                       "map_image_sha256": self._digest, "map_image_status": self._image_status}
+            if player_error is not None:
+                sample["player_status"] = player_error
         except _Unavailable as exc:
             self._reset_map(None)
             observed = time.monotonic()
@@ -284,10 +342,10 @@ class GameMapSampler:
         gen = self._geometry.get("map_generation")
         path = "/map.img" if gen is None else f"/map.img?gen={gen}"
         try:
-            data = _local_get(path, 4 * 1024 * 1024)
+            data = self._client.get(path, 4 * 1024 * 1024)
             if self._stop.is_set():
                 return
-            if _map_info() != self._geometry:
+            if self._read_info() != self._geometry:
                 raise _Unavailable("map_changed")
             pixels = _decode_image(data, ("PNG", "JPEG"))
             encoded = BytesIO()

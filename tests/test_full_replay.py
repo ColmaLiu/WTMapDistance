@@ -32,7 +32,8 @@ def _recording(tmp_path):
     post = baseline.copy()
     cv2.circle(post, (100 + 320, 20 + 240), 13, (255, 220, 0), -1)
     files, manifest = {}, {}
-    for key, offset in (("baseline", -40), ("after-00", 119), ("after-01", 212), ("after-02", 352)):
+    for key, offset in (("baseline", -40), ("after-00", 119), ("after-01", 212),
+                        ("after-02", 352), ("after-04", 551)):
         Image.fromarray(baseline if offset < 0 else post).save(full / (key + ".jpg"), quality=90)
         files[key] = {"offset_ms": offset, "telemetry": telemetry}
         manifest[key] = {"offset_ms": offset, "path": f"full/{key}.jpg"}
@@ -66,8 +67,8 @@ def test_full_frames_use_jpegs_verified_map_and_baseline_coordinates(tmp_path):
     folder = _recording(tmp_path)
     locator = _Locator()
     event = analyze_event(folder, full_frames=True, locator=locator, registration_cache=_Registrar())
-    assert event["eligible"] and event["outcome"] == "measured" and event["selected_frame"] == "after-00"
-    assert locator.calls == 4 and event["evaluation"] is None
+    assert event["eligible"] and event["outcome"] == "unverified_distance" and event["selected_frame"] == "after-00"
+    assert locator.calls == 5 and event["evaluation"] is None
     info = event["localization"]["after-00"]
     assert info["located_xywh"] == (101, 20, 480, 480) and info["crop_xywh"] == (100, 20, 480, 480)
     assert info["path"] == "full/after-00.jpg" and event["input_source"] == "full_client_jpeg"
@@ -76,12 +77,27 @@ def test_full_frames_use_jpegs_verified_map_and_baseline_coordinates(tmp_path):
     assert measurement["marker_client_xy"] == pytest.approx([420, 260], abs=1)
     assert measurement["distance_m"] == pytest.approx(80, abs=1)
     assert measurement["source"].count("8111") == 2
+    assert measurement["player_status"] == "unverified_recording"
+
+
+@pytest.mark.parametrize("view,outcome,status", [
+    ("ground", "measured", "ground_annotated"), ("air", "no_ground_player", "air_vehicle"),
+])
+def test_recording_annotation_selects_ground_origin(tmp_path, view, outcome, status):
+    folder = _recording(tmp_path)
+    event = analyze_event(folder, full_frames=True, locator=_Locator(), registration_cache=_Registrar(),
+                          vehicle_view=view)
+    assert event["outcome"] == outcome and event["measurement"]["player_status"] == status
+    assert event["measurement"]["marker_client_xy"] == pytest.approx([420, 260], abs=1)
+    assert (event["measurement"]["distance_m"] is not None) == (view == "ground")
+    if view == "air":
+        assert event["measurement"]["controlled_player_distance_m"] == pytest.approx(80, abs=1)
 
 
 def test_fixed_hud_with_panned_terrain_is_not_compared(tmp_path):
     event = analyze_event(_recording(tmp_path), full_frames=True, locator=_Locator(pan=15))
     assert event["localization"]["after-00"]["status"] == "map_view_changed"
-    assert event["live_slots"] == {"120": None, "220": None, "350": None}
+    assert event["live_slots"] == {"120": None, "220": None, "350": None, "550": None}
     assert event["outcome"] == "no_post" and event["measurement"] is None and not event["eligible"]
 
 
@@ -95,7 +111,7 @@ def test_failed_live_slot_does_not_borrow_a_later_located_frame(tmp_path):
     (folder / "full" / "after-03.jpg").write_bytes((folder / "full" / "after-00.jpg").read_bytes())
     trace_file.write_text(json.dumps(trace), encoding="utf-8")
     event = analyze_event(folder, full_frames=True, locator=_Locator(), registration_cache=_Registrar())
-    assert event["live_slots"] == {"120": None, "220": "after-01", "350": "after-02"}
+    assert event["live_slots"] == {"120": None, "220": "after-01", "350": "after-02", "550": "after-04"}
     assert not event["eligible"] and event["localization"]["after-03"]["status"] == "located"
 
 

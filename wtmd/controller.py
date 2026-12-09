@@ -30,7 +30,7 @@ from .live_minimap import LiveFrame, crop, locate_frame, prepare_event
 from .map_registration import MapRegistrar
 from .grid_calibration import GridCalibrationDialog
 from .main_window import MainWindow
-from .measurement import LIVE_POST_DELAYS_MS, measure_marker, select_marker_frame
+from .measurement import LIVE_FINISH_DELAY_MS, LIVE_POST_DELAYS_MS, measure_marker, select_marker_frame
 from .minimap_locator import MiniMapLocator
 from .models import (
     AppConfig,
@@ -136,7 +136,7 @@ class ApplicationController(QObject):
 
     def _start_sampler(self) -> None:
         if self._sampler is None:
-            self._sampler = GameMapSampler(poll_interval=0.15)
+            self._sampler = GameMapSampler()
             self._sampler.start()
 
     def _stop_sampler(self) -> None:
@@ -296,7 +296,7 @@ class ApplicationController(QObject):
         elapsed = round(1000 * (monotonic() - trigger_monotonic))
         for delay in LIVE_POST_DELAYS_MS:
             QTimer.singleShot(max(0, delay - elapsed), lambda delay_ms=delay: self._capture_post_frame(delay_ms, generation))
-        QTimer.singleShot(max(0, 430 - elapsed), lambda: self._finish_hotkey_capture(generation))
+        QTimer.singleShot(max(0, LIVE_FINISH_DELAY_MS - elapsed), lambda: self._finish_hotkey_capture(generation))
 
     def _capture_post_frame(self, requested_delay_ms: int, generation: int) -> None:
         live = self._event_config
@@ -310,7 +310,7 @@ class ApplicationController(QObject):
             self._cancel_capture("截图期间游戏切到后台")
             return
         if (frame is not None and self._trigger_at is not None
-                and self._trigger_at <= frame.sample.start <= self._trigger_at + 0.60):
+                and self._trigger_at <= frame.sample.start <= self._trigger_at + LIVE_FINISH_DELAY_MS / 1000):
             self._post_frames[str(requested_delay_ms)] = frame
         elif self._debug_session:
             self._debug_event(
@@ -433,13 +433,14 @@ class ApplicationController(QObject):
         measurement = measure_marker(frame, marker, config, telemetry=telemetry, map_rgb=map_rgb,
                                      registration_cache=self._registrar)
         scale = measurement["scale"]
-        self.window.player_status.setText(measurement.get("player_source") or "未能确定本人位置")
+        player_message = measurement.get("player_message") or "8111 地面载具位置不可用"
+        self.window.player_status.setText(measurement.get("player_source") or player_message)
         self.window.scale_status.setText(scale["source"] or "未能确定地图尺度")
         if self._debug_session:
             self._debug_event("scale_measurements", **scale)
             self._debug_event("measurement", **measurement)
         if measurement["player_xy"] is None:
-            self._fail("无法确定玩家位置", stage="player_resolution")
+            self._fail(player_message, stage="player_resolution")
             return None
         if measurement["distance_m"] is None:
             self._fail(
@@ -597,7 +598,7 @@ class ApplicationController(QObject):
                         "marker_match_radius_px": MARKER_MATCH_RADIUS_PX,
                         "minimum_marker_score": MIN_MARKER_SCORE,
                         "capture_delays_ms": list(LIVE_POST_DELAYS_MS),
-                        "finish_delay_ms": 430,
+                        "finish_delay_ms": LIVE_FINISH_DELAY_MS,
                     },
                 },
                 started_monotonic=trigger_monotonic,

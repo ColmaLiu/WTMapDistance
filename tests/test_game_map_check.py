@@ -1,4 +1,5 @@
 import json
+from hashlib import sha256
 
 import cv2
 import numpy as np
@@ -10,7 +11,15 @@ from recording_v1 import write_v1_event
 
 
 def test_offline_scale_comparison_uses_labeled_frame(tmp_path):
-    bg = np.full((360, 360, 3), 60, np.uint8)
+    rng = np.random.default_rng(128)
+    terrain = rng.integers(30, 110, (90, 90), dtype=np.uint8)
+    terrain = cv2.resize(terrain, (360, 360), interpolation=cv2.INTER_CUBIC)
+    bg = cv2.cvtColor(terrain, cv2.COLOR_GRAY2RGB)
+    encoded = cv2.imencode(".png", bg)[1].tobytes()
+    digest = sha256(encoded).hexdigest()
+    maps = tmp_path / "maps"
+    maps.mkdir()
+    (maps / (digest + ".png")).write_bytes(encoded)
     for axis in range(20, 350, 50):
         cv2.line(bg, (axis, 0), (axis, 359), (210, 210, 210), 2)
         cv2.line(bg, (0, axis), (359, axis), (210, 210, 210), 2)
@@ -18,21 +27,31 @@ def test_offline_scale_comparison_uses_labeled_frame(tmp_path):
     post = bg.copy()
     cv2.circle(post, (240, 210), 10, (255, 220, 0), -1)
     cfg = AppConfig(manual_scale_m=200, manual_grid_px=50, force_manual_scale=True, force_manual_grid=True)
-    data = {"status": "ok", "age_ms": 110, "map": {"grid_steps": [100, 100]}}
+    data = {"status": "ok", "age_ms": 110, "player_xy": [0.15, 0.25],
+            "map": {"grid_steps": [100, 100], "map_min": [0, 0], "map_max": [720, 720]},
+            "map_image_sha256": digest, "map_image_status": "ok"}
     frames = [("baseline", -195, bg)]
     frames.extend((f"after-{i:02}", offset, post) for i, offset in enumerate((155, 325, 585)))
     folder = write_v1_event(tmp_path, frames, config=cfg, telemetry=data)
     (folder / "labels.json").write_text(json.dumps({"marker": "present", "frame": "after-02", "distance_m": 470}))
-    result = compare_path(tmp_path)
+    unverified = compare_path(tmp_path)
+    assert unverified["events"][0]["player_status"] == "unverified_recording"
+    assert unverified["summary"]["paired_distance_labels"] == 0
+    airborne = compare_path(tmp_path, vehicle_views={folder.name: "air"})
+    assert airborne["events"][0]["player_status"] == "air_vehicle"
+    assert airborne["events"][0]["reason"] == "no_ground_player"
+    assert airborne["summary"]["candidate_estimates"] == 0
+    result = compare_path(tmp_path, vehicle_views={folder.name: "ground"})
     row = result["events"][0]
     assert row["reason"] == "ok" and row["frame"] == "after-02"
+    assert row["player_status"] == "ground_annotated"
     assert row["candidate_m_per_px"] == pytest.approx(2, rel=.04)
     assert row["candidate_m"] == pytest.approx(row["visual_m"] / 2, rel=.04)
     assert result["summary"]["paired_distance_labels"] == 1
     assert result["summary"]["paired_candidate_mae_m"] == abs(470 - row["candidate_m"])
     (folder / "labels.json").write_text(json.dumps({"marker": "present", "frame": "after-02",
                                                   "marker_xy": [20, 20], "distance_m": 470}))
-    mismatched = compare_path(tmp_path)
+    mismatched = compare_path(tmp_path, vehicle_views={folder.name: "ground"})
     assert mismatched["events"][0]["reason"] == "point_label_mismatch"
     assert mismatched["summary"]["paired_distance_labels"] == 0
 

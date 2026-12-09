@@ -36,20 +36,20 @@ def _trace(folder):
     return json.loads((folder / "trace.json").read_text(encoding="utf-8"))
 
 
-def test_v1_replay_and_label_metrics(tmp_path):
+def test_visual_arrow_alone_is_not_a_ground_origin_in_v1_label_metrics(tmp_path):
     folder = _record(tmp_path)
     _write(folder, "labels.json", {"marker": "present", "frame": "after-02",
                                    "marker_xy": [240, 210], "player_xy": [105, 107], "distance_m": 340})
     report = analyze_event(folder)
-    assert report["eligible"] and report["outcome"] == "measured"
+    assert report["eligible"] and report["outcome"] == "no_ground_player"
     assert report["selected_frame"] == "after-00"
     assert report["measurement"]["scale"]["meters_per_pixel"] == 2
-    assert report["measurement"]["distance_m"] == pytest.approx(340, abs=5)
+    assert report["measurement"]["distance_m"] is None
     assert report["timing_ms"]["baseline"] < 0 < report["timing_ms"]["after-00"]
     assert report["evaluation"]["event_presence"] == "tp"
-    assert report["evaluation"]["errors"]["player_xy"] < 3
+    assert report["evaluation"]["errors"]["player_xy"] is None
     assert report["evaluation"]["errors"]["marker_xy"] < 3
-    assert report["evaluation"]["errors"]["distance_m"] < 5
+    assert report["evaluation"]["errors"]["distance_m"] is None
 
 
 def test_batch_counts_absent_unlabeled_unsure_and_partial_separately(tmp_path):
@@ -79,8 +79,13 @@ def test_live_window_excludes_late_marker_but_all_frames_and_labels_can_find_it(
     for key in ("after-00", "after-01", "after-02"):
         (folder / f"{key}.png").write_bytes((folder / "baseline.png").read_bytes())
     _write(folder, "labels.json", {"marker": "present", "frame": "after-03", "marker_xy": [240, 210]})
+    # The marker becomes recognizable only at the fourth live capture.
+    assert analyze_event(folder)["selected_frame"] == "after-03"
+    trace = _trace(folder)
+    trace["files"]["after-03"]["offset_ms"] = 690
+    _write(folder, "trace.json", trace)
     live = analyze_event(folder)
-    assert live["eligible"] and live["outcome"] == "no_marker"
+    assert not live["eligible"] and live["outcome"] == "no_marker"
     assert live["evaluation"]["event_presence"] == "fn"
     assert live["evaluation"]["errors"]["marker_xy"] < 3
     assert live["evaluation"]["reference_in_window"] is False
@@ -89,8 +94,8 @@ def test_live_window_excludes_late_marker_but_all_frames_and_labels_can_find_it(
 
 
 def test_timing_gap_and_competing_slots_never_duplicate_a_frame(tmp_path):
-    assert match_live_frames({"one": 170}) == {120: "one", 220: None, 350: None}
-    assert match_live_frames({"one": 170, "two": 271, "late": 701}) == {120: "one", 220: "two", 350: None}
+    assert match_live_frames({"one": 170}) == {120: "one", 220: None, 350: None, 550: None}
+    assert match_live_frames({"one": 170, "two": 271, "late": 701}) == {120: "one", 220: "two", 350: None, 550: None}
     folder = _record(tmp_path)
     trace = _trace(folder)
     trace["files"].pop("after-01")
@@ -115,7 +120,7 @@ def test_debug_entry_uses_same_scale_and_selected_frame(tmp_path):
     debug_report = analyze_session(folder)
     assert debug_report["selected_frame"] == "after-120ms"
     assert debug_report["distance_m"] == current["measurement"]["distance_m"]
-    assert debug_report["visual_player"] == current["measurement"]["player_xy"]
+    assert debug_report["player_xy"] == current["measurement"]["player_xy"]
 
 
 @pytest.mark.parametrize("damage", ["outside", "missing", "shape", "timestamp", "garbage", "badlabel"])
@@ -139,7 +144,7 @@ def test_bad_sample_is_reported_without_losing_other_events(tmp_path, damage):
     _write(folder, "trace.json", trace)
     result = analyze_path(tmp_path)
     assert result["summary"]["events"] == 2 and result["summary"]["invalid"] == 1
-    assert result["events"][0]["error"] and result["events"][1]["outcome"] == "measured"
+    assert result["events"][0]["error"] and result["events"][1]["outcome"] == "no_ground_player"
 
 
 def test_excludes_black_baseline_from_metrics_and_never_replaces_it_with_post(tmp_path):
@@ -166,3 +171,16 @@ def test_cli_reports_damage_and_refuses_to_overwrite_existing_file(tmp_path):
     (folder / "after-01.png").unlink()
     assert main([str(folder)]) == 1
     assert main([str(tmp_path / "不存在")]) == 2
+
+
+def test_cli_vehicle_annotations_apply_only_to_the_named_events(tmp_path):
+    first = _record(tmp_path)
+    second = _record(tmp_path, 2)
+    report_path = tmp_path / "report.json"
+    assert main([str(tmp_path), "--vehicle-view", f"{first.name}=ground",
+                 "--vehicle-view", f"{second.name}=air", "--report", str(report_path)]) == 0
+    events = json.loads(report_path.read_text(encoding="utf-8"))["events"]
+    assert [event["vehicle_view"] for event in events] == ["ground", "air"]
+    assert events[1]["measurement"]["player_status"] == "air_vehicle"
+    assert main([str(tmp_path), "--vehicle-view", "absent=air"]) == 2
+    assert main([str(first), "--vehicle-view", ".=air", "--vehicle-view", f"{first.name}=ground"]) == 2

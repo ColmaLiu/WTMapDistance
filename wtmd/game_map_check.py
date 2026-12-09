@@ -15,7 +15,7 @@ from .detection import detect_regular_grid
 from .game_map import _number, _pair, load_recorded_map
 from .measurement import inspect_scale, measure_marker
 from .models import AppConfig, MarkerCandidate
-from .replay import analyze_path
+from .replay import analyze_path, parse_vehicle_views
 from .replay_io import event_file, read_client_frame, read_json_object, read_rgb_frame
 
 
@@ -41,7 +41,7 @@ def candidate_scale(telemetry, grid_px):
 
 
 def _compare(folder: Path, replay: dict) -> dict:
-    row = {"folder": replay["folder"]}
+    row = {"folder": replay["folder"], "vehicle_view": replay.get("vehicle_view")}
     if not replay["eligible"]:
         return {**row, "reason": "invalid_event" if replay.get("error") else "partial_event"}
     evaluation = replay.get("evaluation") or {}
@@ -67,6 +67,14 @@ def _compare(folder: Path, replay: dict) -> dict:
     else:
         frame = read_rgb_frame(folder, key, entry)
         config = AppConfig.from_dict(trace["context"]["config"])
+    snap = entry.get("telemetry")
+    measured = replay["measurement"] if key == replay["selected_frame"] else measure_marker(
+        frame, MarkerCandidate(**obs["selected"]), config, telemetry=snap, map_rgb=load_recorded_map(folder, snap),
+        replay_vehicle_view=replay["vehicle_view"])
+    row["player_status"] = measured["player_status"]
+    player_xy = measured["player_xy"]
+    if player_xy is None:
+        return {**row, "reason": "no_ground_player"}
     errors = evaluation.get("errors", {})
     point_errors = {name: errors[name] for name in ("marker_xy", "player_xy") if name in errors}
     if point_errors:
@@ -75,18 +83,12 @@ def _compare(folder: Path, replay: dict) -> dict:
         row.update(point_errors_px=point_errors, point_tolerance_px=tolerance)
         if any(error is None or error > tolerance for error in point_errors.values()):
             return {**row, "reason": "point_label_mismatch"}
-    snap = entry.get("telemetry")
-    measured = replay["measurement"] if key == replay["selected_frame"] else measure_marker(
-        frame, MarkerCandidate(**obs["selected"]), config, telemetry=snap, map_rgb=load_recorded_map(folder, snap))
-    player_xy = measured["player_xy"]
-    if player_xy is None:
-        return {**row, "reason": "no_hud_player"}
     separation = math.dist(player_xy, measured["marker_xy"])
     visual_scale = inspect_scale(frame, config).meters_per_pixel
     row["visual_m"] = separation * visual_scale if visual_scale is not None else None
     pitches = detect_regular_grid(frame)
     grid_px = mean(pitches) if pitches and math.isclose(*pitches, rel_tol=0.05) else None
-    mpp, row["reason"] = candidate_scale(entry.get("telemetry"), grid_px)
+    mpp, row["reason"] = candidate_scale(snap, grid_px)
     if mpp is not None:
         row.update(grid_px=grid_px, candidate_m_per_px=mpp,
                    candidate_m=separation * mpp)
@@ -95,7 +97,8 @@ def _compare(folder: Path, replay: dict) -> dict:
 
 def summarize(rows: list[dict]) -> dict:
     labeled = [r for r in rows if "expected_m" in r]
-    paired = [r for r in labeled if r.get("visual_m") is not None and r.get("candidate_m") is not None]
+    paired = [r for r in labeled if r.get("visual_m") is not None and r.get("candidate_m") is not None
+              and r.get("player_status") != "unverified_recording"]
     delta = [abs(r["visual_m"] - r["candidate_m"]) for r in rows
              if r.get("visual_m") is not None and r.get("candidate_m") is not None]
     return {
@@ -110,10 +113,10 @@ def summarize(rows: list[dict]) -> dict:
     }
 
 
-def compare_path(root: Path) -> dict:
+def compare_path(root: Path, *, vehicle_views: dict[str, str] | None = None) -> dict:
     # This experiment compares scales on a common frame. Include the full
     # recorded interval so a late, explicitly labeled frame can be evaluated.
-    reports = analyze_path(root, mode="all")["events"]
+    reports = analyze_path(root, mode="all", vehicle_views=vehicle_views)["events"]
     rows = []
     for report in reports:
         try:
@@ -129,10 +132,12 @@ def main(argv=None):
     configure_console()
     parser = argparse.ArgumentParser(description="离线比较采集时启用的手动网格标定和 8111 网格步长")
     parser.add_argument("folder", type=Path, help="单个采集事件、单次采集或整个数据集")
+    parser.add_argument("--vehicle-view", action="append", default=[], metavar="EVENT=ground|air",
+                        help="人工确认的各事件载具视角，可重复指定")
     parser.add_argument("--report", type=Path, help="把每个事件的结果写入一个新 JSON 文件")
     args = parser.parse_args(argv)
     try:
-        result = compare_path(args.folder)
+        result = compare_path(args.folder, vehicle_views=parse_vehicle_views(args.vehicle_view))
         if args.report:
             with args.report.open("x", encoding="utf-8") as f:
                 json.dump(result, f, ensure_ascii=False, allow_nan=False, indent=2)

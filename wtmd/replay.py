@@ -97,9 +97,11 @@ def match_live_frames(offsets: dict[str, float]) -> dict[int, str | None]:
 
 
 def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None,
-                  full_frames: bool = False, locator=None) -> dict:
+                  full_frames: bool = False, locator=None, vehicle_view: str = "unknown") -> dict:
     if mode not in ("live", "all"):
         raise ValueError("回放模式需要为 live 或 all")
+    if vehicle_view not in ("unknown", "ground", "air"):
+        raise ValueError("回放载具视角应为 ground、air 或 unknown")
     trace = read_json_object(event_file(folder, "trace.json"))
     version = trace.get("schema_version")
     if type(version) is not int or version not in (1, 2) or trace.get("session_kind") != "recording":
@@ -131,6 +133,7 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None,
             raise ValueError("同一事件中截图区域尺寸变化，无法比较像素")
     report = {
         "session": trace.get("session_id"), "recorded_status": status, "mode": mode,
+        "vehicle_view": vehicle_view,
         "started_at": trace.get("started_at"),
         "recorded_message": trace.get("message"), "timing_ms": {key: offsets[key] for key in keys},
         "black_frames": [], "baseline_candidates": [], "frames": [], "selected_frame": None,
@@ -215,7 +218,7 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None,
         report["frames"] = [asdict(obs) for obs in observations]
         report["outcome"] = "no_marker" if by_key else "no_post"
     if source:
-        # The live hotkey captures three frames before attempting localization.
+        # The live hotkey captures its scheduled frames before localization.
         # If its nearest recorded counterpart is unusable, that slot stays empty.
         slots = match_live_frames({key: offsets[key] for key in post})
         slots = {delay: key if key in by_key else None for delay, key in slots.items()}
@@ -239,7 +242,7 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None,
         snap = entry.get("telemetry")
         image = source.read(key, entry) if source else read_rgb_frame(folder, key, entry)
         result = measure_marker(image, marker, config, telemetry=snap, map_rgb=load_recorded_map(folder, snap),
-                                registration_cache=registration_cache)
+                                registration_cache=registration_cache, replay_vehicle_view=vehicle_view)
         if source:
             x, y, _, _ = source.frames[key]["crop_xywh"]
             for name in ("player", "marker"):
@@ -249,8 +252,14 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None,
 
     if report["selected_frame"] is not None:
         result = report["measurement"] = measure_frame(report["selected_frame"])
-        report["outcome"] = ("no_player" if result["player_xy"] is None else
-                             "no_scale" if result["distance_m"] is None else "measured")
+        if result["player_xy"] is None:
+            report["outcome"] = "no_ground_player"
+        elif result["distance_m"] is None:
+            report["outcome"] = "no_scale"
+        elif result["player_status"] == "unverified_recording":
+            report["outcome"] = "unverified_distance"
+        else:
+            report["outcome"] = "measured"
     # Keep incomplete/black captures visible without treating them as
     # recognition failures or allowing them to inflate true negatives.
     quality = report["image_quality"] = stats.report()
@@ -343,7 +352,8 @@ def summarize(events: list[dict]) -> dict:
             "reference_frame_errors": errors}
 
 
-def analyze_path(root: Path, mode: str = "live", *, full_frames: bool = False) -> dict:
+def analyze_path(root: Path, mode: str = "live", *, full_frames: bool = False,
+                 vehicle_views: dict[str, str] | None = None) -> dict:
     if not root.is_dir():
         raise ValueError(f"目录不存在: {root}")
     if (root / "trace.json").is_file():
@@ -354,13 +364,24 @@ def analyze_path(root: Path, mode: str = "live", *, full_frames: bool = False) -
                          if p.is_dir() and not p.name.endswith(".tmp"))
     if not folders:
         raise ValueError("目录内没有采集事件")
+    views = {}
+    paths = {folder.relative_to(root).as_posix(): folder for folder in folders}
+    for name, view in (vehicle_views or {}).items():
+        name = Path(name).as_posix()
+        folder = paths.get(name)
+        if folder is None and len(folders) == 1 and name == folders[0].name:
+            folder = folders[0]
+        if folder is None or folder in views or view not in ("ground", "air"):
+            raise ValueError(f"载具标注需要唯一的事件相对路径与 ground 或 air：{name}={view}")
+        views[folder] = view
     events = []
     registrar = MapRegistrar()
     locator = MiniMapLocator()
     for folder in folders:
         try:
             event = analyze_event(folder, mode, registration_cache=registrar,
-                                  full_frames=full_frames, locator=locator)
+                                  full_frames=full_frames, locator=locator,
+                                  vehicle_view=views.get(folder, "unknown"))
         except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, cv2.error,
                 Image.DecompressionBombError) as exc:
             event = {"error": str(exc), "eligible": False}
@@ -398,18 +419,31 @@ def write_contact_sheet(folder: Path, report: dict, path: Path):
         sheet.save(output, format="PNG")
 
 
+def parse_vehicle_views(items: list[str]) -> dict[str, str]:
+    views = {}
+    for item in items:
+        event, sep, view = item.rpartition("=")
+        if not sep or not event or event in views or view not in ("ground", "air"):
+            raise ValueError("--vehicle-view 需要唯一的 事件目录=ground 或 事件目录=air")
+        views[event] = view
+    return views
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="离线回放 WTMapDistance 采集事件并评估可选人工标注")
     parser.add_argument("folder", type=Path, help="单个事件、单次采集或整个数据集目录")
     parser.add_argument("--mode", choices=("live", "all"), default="live",
-                        help="默认按实时界面的 120/220/350 ms 取帧；all 使用录制全窗口")
+                        help="默认按实时界面的取帧时刻回放，all 使用全部录制帧")
     parser.add_argument("--full-frames", action="store_true",
                         help="对 v1 录像也使用完整游戏截图与 8111 底图自动定位（v2 总是使用完整画面）")
+    parser.add_argument("--vehicle-view", action="append", default=[], metavar="EVENT=ground|air",
+                        help="人工确认的载具视角，可重复指定相对事件目录，例如 event-000003=air")
     parser.add_argument("--report", type=Path, help="保存完整 UTF-8 JSON 到一个新文件，终端只显示汇总")
     parser.add_argument("--sheet", type=Path, help="为单个事件生成按时间排列的 PNG 总览，保留原图")
     args = parser.parse_args(argv)
     try:
-        result = analyze_path(args.folder, args.mode, full_frames=args.full_frames)
+        views = parse_vehicle_views(args.vehicle_view)
+        result = analyze_path(args.folder, args.mode, full_frames=args.full_frames, vehicle_views=views)
         if args.sheet:
             if not (args.folder / "trace.json").is_file() or result["summary"]["invalid"]:
                 raise ValueError("--sheet 需要一个可读取的单独事件目录")

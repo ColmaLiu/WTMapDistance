@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 
 from wtmd.map_registration import MapRegistration
-from wtmd.minimap_locator import MiniMapLocator, same_minimap_rect, same_minimap_view
+from wtmd.minimap_locator import MiniMapLocator, _axis_limits, same_minimap_rect, same_minimap_view
 
 
 def terrain(seed):
@@ -58,6 +58,26 @@ def test_zoomed_minimap_returns_only_visible_viewport_and_rejects_changed_terrai
     smaller = (rect[0]+31, rect[1]+31, rect[2]-62, rect[3]-62)
     clipped = scene(base, window, smaller, rendered=583, crop=(100, 124))
     assert same_minimap_rect(finder.locate(clipped, base, "map"), smaller)
+
+
+def test_detailed_battlefield_does_not_starve_dim_hud_of_landmarks():
+    rng = np.random.default_rng(1618)
+    texture = rng.integers(0, 256, (400, 640, 3), np.uint8)
+    full = cv2.resize(texture, (1280, 800), interpolation=cv2.INTER_CUBIC)
+    base = terrain(36)
+    full[312:552, 495:735] = cv2.resize(base, (240, 240)) * .48 + 30
+    finder = MiniMapLocator()
+    assert same_minimap_rect(finder.locate(full, base, "map"), (495, 312, 240, 240))
+
+
+def test_translucent_hud_edge_survives_partial_occlusion():
+    rng = np.random.default_rng(278)
+    terrain_strip = rng.normal(125, 15, (240, 360)).astype(np.uint8)
+    battlefield = rng.integers(0, 250, terrain_strip.shape, np.uint8)
+    observed = battlefield.copy()
+    observed[:, 38:315] = terrain_strip[:, 38:315] * .45 + 90
+    observed[128:, 284:315] = battlefield[128:, 284:315]
+    assert _axis_limits(observed, terrain_strip, 0, 240) == (38, 315)
 
 
 def test_view_comparison_accepts_only_small_screen_displacements():

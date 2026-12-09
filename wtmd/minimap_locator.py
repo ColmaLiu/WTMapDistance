@@ -46,8 +46,19 @@ def _axis_limits(observed, expected, inner_start, inner_end):
     # Limit the influence of text, markers or grid lines crossing a column.
     obs = np.clip(obs - cv2.GaussianBlur(obs, (1, 13), 0), -24, 24)
     ref = np.clip(ref - cv2.GaussianBlur(ref, (1, 13), 0), -24, 24)
-    norm = np.sqrt(np.sum(obs*obs, axis=0) * np.sum(ref*ref, axis=0))
-    score = np.sum(obs*ref, axis=0) / np.maximum(norm, 1)
+    def correlation(a, b):
+        norm = np.sqrt(np.sum(a*a, axis=0) * np.sum(b*b, axis=0))
+        return np.sum(a*b, axis=0) / np.maximum(norm, 1), norm
+
+    score, norm = correlation(obs, ref)
+    # The HUD scale or a bright scene behind a translucent map can obscure
+    # part of an edge. Compare separate strips so the remaining terrain can
+    # support that edge. Discount strip scores, which use fewer samples.
+    strips = min(8, len(obs) // 40)
+    if strips >= 3:
+        local = [correlation(a, b)[0] for a, b in
+                 zip(np.array_split(obs, strips), np.array_split(ref, strips))]
+        score = np.maximum(score, np.quantile(local, .6, axis=0) - .12)
     good = ((score >= 0.23) & (norm > len(obs)*2)).astype(np.uint8)[None, :]
     # Text can occlude a few adjacent columns. Do not bridge distinct regions.
     opened = cv2.morphologyEx(good, cv2.MORPH_OPEN, np.ones((1, 3), np.uint8))
@@ -80,7 +91,7 @@ class MiniMapLocator:
         self.registration: MapRegistration | None = None
         self._map_key = None
         self._map_features = cv2.SIFT_create(nfeatures=1800, contrastThreshold=.012)
-        self._scene_features = cv2.SIFT_create(nfeatures=5000, contrastThreshold=.015)
+        self._scene_features = cv2.SIFT_create(contrastThreshold=.015)
         self._matcher = cv2.BFMatcher(cv2.NORM_L2)
         self._rect = None
         self._screen_shape = None
@@ -108,7 +119,16 @@ class MiniMapLocator:
 
     def _discover(self, full):
         scene = _gray_preview(full, max_dimension=1152)
-        scene_points, descriptors = self._scene_features.detectAndCompute(scene, None)
+        # A detailed battlefield can exhaust a global SIFT budget before any
+        # lower-contrast terrain on the HUD is selected. Reserve features in
+        # every part of the window, including HUDs that straddle cell edges.
+        cells = {}
+        for point in self._scene_features.detect(scene, None):
+            cell = (int(point.pt[0]) // 160, int(point.pt[1]) // 160)
+            cells.setdefault(cell, []).append(point)
+        scene_points = [point for group in cells.values()
+                        for point in sorted(group, key=lambda p: -p.response)[:180]]
+        scene_points, descriptors = self._scene_features.compute(scene, scene_points)
         if descriptors is None or len(descriptors) < 16:
             return None
         # Fine terrain detail can disappear on a small HUD. Match a second

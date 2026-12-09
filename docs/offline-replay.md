@@ -32,14 +32,22 @@ python -m wtmd.replay ".\recordings" --full-frames --report full-frame-results.j
 
 `localization` 列出每帧自动找到的 `located_xywh` 和实际用于对比的 `crop_xywh`，四个数分别是左、上、宽、高，单位为完整游戏画面的物理像素。`measurement.marker_client_xy` 和 `player_client_xy` 可直接画回整帧核对。按键期间地图缩放、平移或消失时，无法与基准对齐的帧会标出原因。
 
+有些录像保存了 8111 本人坐标，但没有记录载具类型。确认当时的游戏视角后，可以按相对事件路径标注。对单个事件运行时，路径使用 `.`。
+
+```powershell
+python -m wtmd.replay ".\recordings\一局的目录" --vehicle-view event-000001=ground --vehicle-view event-000002=air --report results.json
+```
+
+地面视角标注只补充载具身份，坐标仍取自该帧的 8111 快照。身份未知时报告将结果标为 `unverified_distance`。飞行视角缺少独立确认的本人地面载具坐标时，地面 `distance_m` 为空。离线字段 `controlled_player_distance_m` 可单独核对当前受控对象到黄标的地图平距。
+
 ## 如何读结果
 
 回放会统计每次事件中不同的小地图帧数，并核对同一批次里相隔至少三秒的连续静止事件。如果画面一直逐像素相同，批量评估会排除整组。只出现一次静止可以是真实的静止画面。录像缺少 8111 尺度时，仍可使用录制时已启用的有效手动标定。
 
-- `timing_ms` 列出源帧相对按键时间，`frames` 记录各按键后截图内的候选及该帧胜出者。默认 `--mode live` 从录制中为实时界面的 120、220、350 毫秒各匹配一帧，允许相差 55 毫秒。先尽量匹配所有时刻，再最小化总时间误差，同一帧只用一次。`live_slots` 显示实际匹配，缺少时为 null。任一时刻缺帧，此事件仍显示识别结果，但不计入默认评估。回放只能近似实时采样，不能复原当时没有抓到的画面。
+- `timing_ms` 列出源帧相对按键时间，`frames` 记录各按键后截图内的候选及该帧胜出者。默认 `--mode live` 从录制中为实时界面的 120、220、350、550 毫秒各匹配一帧，允许相差 55 毫秒。先尽量匹配所有时刻，再最小化总时间误差，同一帧只用一次。`live_slots` 显示实际匹配，缺少时为 null。任一时刻缺帧，此事件仍显示识别结果，但不计入默认评估。回放只能近似实时采样，不能复原当时没有抓到的画面。
 - `selected_frame` 是当前模式选择的帧。另跑一次 `python -m wtmd.replay ".\recordings" --mode all --report all-frames.json` 会在覆盖至约 720 毫秒的全部按键后截图里寻找黄标。若同一事件仅在 all 模式命中，可查看帧时间评估黄标是否出现得较晚。
 - `measurement` 给出选中帧的黄标、玩家位置、比例来源和游戏地图平面距离。`outcome` 指明在哪一步失去信息，如 `no_baseline`、`no_post`、`no_marker`、`no_player` 或 `no_scale`。没有比例仍可以检查黄标识别。
-- 在 `measurement` 中，`player_source` 说明本人坐标来自接口还是画面，`telemetry_age_ms` 是截图与接口观测的时差。`scale.meters_per_pixel_xy` 给出横纵两轴各自的米数比例。底图对齐成功时，`registration` 还包含定位依据的地形匹配点数和其中位像素残差。
+- 在 `measurement` 中，`player_source` 说明 8111 本人坐标及载具身份的依据，`telemetry_age_ms` 是截图与接口观测的时差。`scale.meters_per_pixel_xy` 给出横纵两轴各自的米数比例。底图对齐成功时，`registration` 还包含定位依据的地形匹配点数和其中位像素残差。
 - `recorded_status=partial` 的残缺事件可单独检查。`eligible=false` 表示该事件不参加评估。例如快速连按截短了采集窗口，或者只有黑屏。截到了地图菜单或错误 HUD 也可能有正常颜色，机器无法仅靠这一检查发现，应留为未标注或标为 `unsure`。
 - 文件损坏或标注格式错误时，报告在该事件下写入 `error`，批次中其他事件正常处理。命令退出码 `0` 表示已处理，`1` 表示报告中有坏样本，`2` 表示输入目录或输出命令有误。未标注、没有检出或局部失败不会被误报为文件损坏。
 

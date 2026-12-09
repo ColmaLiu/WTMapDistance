@@ -14,7 +14,6 @@ def _unexpected(*_):
 
 def test_automatic_mode_without_telemetry_reports_no_scale(monkeypatch):
     monkeypatch.setattr(m, "detect_grid_spacing", _unexpected)
-    monkeypatch.setattr(m, "detect_player_arrow", lambda *_: (20, 20))
     marker = MarkerCandidate(50, 60, 20, 20, 200, 4)
     result = m.measure_marker(frame, marker, AppConfig(manual_scale_m=200, manual_grid_px=50))
     assert result["distance_m"] is None
@@ -46,13 +45,13 @@ def test_mismatching_frame_geometry_is_rejected():
 @pytest.fixture
 def map_sample():
     return {"status": "ok", "age_ms": 150, "player_xy": [0.5, 0.25], "map_image_sha256": "a" * 64,
+            "player_object_type": "ground_model",
             "map": {"map_min": [-300, -100], "map_max": [200, 300], "grid_steps": [100, 100]}}
 
 
 def test_map_pose_and_scale_follow_the_registered_axes(monkeypatch, map_sample):
     fit = MapRegistration((20, 10), (100, 200), 24, 0.25)
     monkeypatch.setattr(m.MapRegistrar, "register", lambda *args: fit)
-    monkeypatch.setattr(m, "detect_player_arrow", _unexpected)
     monkeypatch.setattr(m, "inspect_scale", _unexpected)
     marker = MarkerCandidate(82, 100, 20, 20, 200, 4)
     result = m.measure_marker(frame, marker, AppConfig(), telemetry=map_sample, map_rgb=frame)
@@ -61,26 +60,60 @@ def test_map_pose_and_scale_follow_the_registered_axes(monkeypatch, map_sample):
     assert result["distance_m"] == pytest.approx(100)
 
 
-def test_older_pose_falls_back_to_arrow_and_respects_manual_scale(monkeypatch, map_sample):
+def test_older_pose_is_unavailable_even_with_manual_scale(monkeypatch, map_sample):
     fit = MapRegistration((20, 10), (100, 200), 24, 0.25)
     monkeypatch.setattr(m.MapRegistrar, "register", lambda *args: fit)
-    monkeypatch.setattr(m, "detect_player_arrow", lambda *_: (20, 20))
     marker = MarkerCandidate(50, 60, 20, 20, 200, 4)
     config = AppConfig(force_manual_grid=True, manual_grid_px=15, manual_scale_m=30)
     map_sample["age_ms"] = 800
     result = m.measure_marker(frame, marker, config, telemetry=map_sample, map_rgb=frame)
-    assert result["player_xy"] == (20, 20)
+    assert result["player_xy"] is None and result["player_status"] == "stale_player"
     assert result["scale"]["meters_per_pixel_xy"] == (2, 2)
-    assert result["distance_m"] == pytest.approx(100)
+    assert result["distance_m"] is None
 
 
-@pytest.mark.parametrize("age, pitch, expected", [(100, (25, 25), 200), (1501, (25, 25), None),
+@pytest.mark.parametrize("age, pitch, expected", [(100, (25, 25), 4), (1501, (25, 25), None),
                                                   (100, (25, 50), None)])
 def test_unregistered_map_needs_recent_consistent_grid(monkeypatch, map_sample, age, pitch, expected):
-    monkeypatch.setattr(m, "detect_player_arrow", lambda *_: (20, 20))
     monkeypatch.setattr(m, "detect_regular_grid", lambda _: pitch)
     map_sample["age_ms"] = age
     marker = MarkerCandidate(50, 60, 20, 20, 200, 4)
     result = m.measure_marker(frame, marker, AppConfig(), telemetry=map_sample)
-    assert result["player_xy"] == (20, 20)
-    assert result["distance_m"] == expected
+    assert result["scale"]["meters_per_pixel"] == expected
+    assert result["player_xy"] is None and result["distance_m"] is None
+
+
+@pytest.mark.parametrize("kind,view,status,available", [
+    ("ground_model", None, "ground_8111", True),
+    ("aircraft", None, "air_vehicle", False),
+    ("aircraft", "ground", "air_vehicle", False),
+    ("ground_model", "air", "air_vehicle", False),
+    ("other", None, "vehicle_type_unconfirmed", False),
+    (None, "ground", "vehicle_type_unconfirmed", False),
+    ("missing", None, "vehicle_type_unconfirmed", False),
+    ("missing", "ground", "ground_annotated", True),
+    ("missing", "unknown", "unverified_recording", True),
+    ("missing", "air", "air_vehicle", False),
+])
+def test_ground_position_requires_same_frame_8111_identity(monkeypatch, map_sample, kind, view, status, available):
+    map_sample["map"]["hud_type"] = 1
+    if kind == "missing":
+        del map_sample["player_object_type"]
+    else:
+        map_sample["player_object_type"] = kind
+    fit = MapRegistration((20, 10), (100, 200), 24, 0.25)
+    monkeypatch.setattr(m.MapRegistrar, "register", lambda *args: fit)
+    marker = MarkerCandidate(82, 100, 20, 20, 200, 4)
+    result = m.measure_marker(frame, marker, AppConfig(), telemetry=map_sample, map_rgb=frame,
+                              replay_vehicle_view=view)
+    assert result["player_status"] == status
+    assert (result["player_xy"] is not None) == available
+    assert (result["distance_m"] is not None) == available
+    if status == "air_vehicle" and view is not None:
+        assert result["controlled_player_distance_m"] == pytest.approx(100)
+        map_sample["age_ms"] = 700
+        stale = m.measure_marker(frame, marker, AppConfig(), telemetry=map_sample, map_rgb=frame,
+                                 replay_vehicle_view=view)
+        assert stale["controlled_player_distance_m"] is None
+    else:
+        assert "controlled_player_distance_m" not in result

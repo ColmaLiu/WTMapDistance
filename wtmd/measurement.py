@@ -8,11 +8,12 @@ from math import hypot, isfinite, sqrt
 
 import numpy as np
 
-from .detection import detect_grid_spacing, detect_marker_candidates, detect_player_arrow, detect_regular_grid, select_new_marker
+from .detection import detect_grid_spacing, detect_marker_candidates, detect_regular_grid, select_new_marker
 from .map_registration import MapRegistrar
 from .models import AppConfig, MarkerCandidate
 
-LIVE_POST_DELAYS_MS = (120, 220, 350)
+LIVE_POST_DELAYS_MS = (120, 220, 350, 550)
+LIVE_FINISH_DELAY_MS = LIVE_POST_DELAYS_MS[-1] + 80
 
 
 @dataclass
@@ -92,8 +93,45 @@ def _registered_geometry(image, telemetry, map_rgb, registrar):
     return (fit, fit.meters_per_pixel(span)) if fit else (None, None)
 
 
+def _project_player(telemetry, fit):
+    """Return the frame-matched Player position or the reason it cannot be projected."""
+    normalized = _pair(telemetry.get("player_xy"))
+    if telemetry.get("status") == "stale":
+        return None, "stale_player", "8111 本人坐标已过期"
+    if telemetry.get("status") != "ok" or normalized is None or not all(0 <= v <= 1 for v in normalized):
+        return None, "no_player", "8111 未提供有效的本人坐标"
+    age = telemetry.get("age_ms")
+    if type(age) not in (float, int) or not 0 <= age <= 650:
+        return None, "stale_player", "8111 本人坐标已过期"
+    if fit is None:
+        return None, "map_unregistered", "无法将 8111 本人坐标对齐到当前小地图"
+    return fit.project(normalized), None, None
+
+
+def _ground_player(telemetry, replay_vehicle_view, projection):
+    kind = telemetry.get("player_object_type")
+    kind = kind.casefold() if isinstance(kind, str) else None
+    if replay_vehicle_view == "air" or kind == "aircraft":
+        return None, "air_vehicle", "当前为飞行载具，地面载具位置不可用"
+    if projection[0] is None:
+        return projection
+    if kind == "ground_model":
+        status, message = "ground_8111", "8111 地面载具位置"
+    elif replay_vehicle_view and "player_object_type" not in telemetry:
+        # Historical recordings kept only the local object's position. A
+        # replay annotation describes the viewpoint, never the coordinates.
+        if replay_vehicle_view == "ground":
+            status, message = "ground_annotated", "8111 本人位置（人工确认地面视角）"
+        else:
+            status, message = "unverified_recording", "8111 本人位置（录像未确认地面载具身份）"
+    else:
+        return None, "vehicle_type_unconfirmed", "8111 未确认本人对象为地面载具"
+    return projection[0], status, message
+
+
 def measure_marker(image: np.ndarray, marker: MarkerCandidate, config: AppConfig, *,
-                   telemetry=None, map_rgb=None, registration_cache: MapRegistrar | None = None) -> dict:
+                   telemetry=None, map_rgb=None, registration_cache: MapRegistrar | None = None,
+                   replay_vehicle_view: str | None = None) -> dict:
     """Measure a War Thunder HUD marker using only the selected frame and its map sample."""
     telemetry = telemetry if isinstance(telemetry, dict) else {}
     age = telemetry.get("age_ms")
@@ -102,17 +140,10 @@ def measure_marker(image: np.ndarray, marker: MarkerCandidate, config: AppConfig
               and type(age) in (float, int) and 0 <= age <= 1500)
     fit, axes = _registered_geometry(image, telemetry, map_rgb, registration_cache) if usable else (None, None)
 
-    player = None
-    player_source = "画面玩家箭头"
-    normalized = _pair(telemetry.get("player_xy"))
-    # A map is static, but a player's position can change appreciably during
-    # a missed poll. Use an older observation only for its map geometry.
-    if fit and telemetry.get("status") == "ok" and age <= 650 and normalized is not None:
-        if all(0 <= v <= 1 for v in normalized):
-            player = fit.project(normalized)
-            player_source = "8111 本人位置"
-    if player is None:
-        player = detect_player_arrow(image, marker)
+    if replay_vehicle_view not in (None, "unknown", "ground", "air"):
+        raise ValueError("回放载具视角应为 ground、air 或 unknown")
+    projection = _project_player(telemetry, fit)
+    player, player_status, player_message = _ground_player(telemetry, replay_vehicle_view, projection)
 
     manual = config.force_manual_grid or config.force_manual_scale
     scale_source = "8111 地图边界与底图配准"
@@ -133,13 +164,20 @@ def measure_marker(image: np.ndarray, marker: MarkerCandidate, config: AppConfig
         axes = (scale.meters_per_pixel,) * 2 if scale.meters_per_pixel is not None else None
         scale.meters_per_pixel_xy = axes
 
-    distance = None
-    if player is not None and axes is not None:
-        distance = hypot((marker.x - player[0]) * axes[0], (marker.y - player[1]) * axes[1])
-    return {
+    controlled_xy = projection[0]
+    controlled_distance = None
+    if controlled_xy is not None and axes is not None:
+        controlled_distance = hypot((marker.x - controlled_xy[0]) * axes[0],
+                                    (marker.y - controlled_xy[1]) * axes[1])
+    distance = controlled_distance if player is not None else None
+    result = {
         "marker_xy": [marker.x, marker.y], "player_xy": player, "distance_m": distance,
-        "player_source": player_source if player is not None else None,
-        "source": f"{player_source} + {scale.source}" if distance is not None else "",
+        "player_source": player_message if player is not None else None,
+        "player_status": player_status, "player_message": player_message,
+        "source": f"{player_message} + {scale.source}" if distance is not None else "",
         "scale": asdict(scale), "registration": asdict(fit) if fit else None,
         "telemetry_age_ms": age if usable else None,
     }
+    if replay_vehicle_view is not None and player_status == "air_vehicle":
+        result["controlled_player_distance_m"] = controlled_distance
+    return result
