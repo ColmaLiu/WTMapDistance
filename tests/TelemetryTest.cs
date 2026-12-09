@@ -1,4 +1,4 @@
-// Compile with src\Telemetry.cs, /r:System.Drawing.dll and /r:System.Web.Extensions.dll.
+// The loopback fixture feeds real HTTP responses through telemetry and trace serialization.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -23,6 +23,7 @@ internal sealed class TelemetryTest
         private int generationReads;
         private volatile bool stop;
         internal volatile int Mode, Images;
+        internal volatile string ObjectsBody;
         internal int Port { get { return ((IPEndPoint)server.LocalEndpoint).Port; } }
 
         internal Fixture()
@@ -54,6 +55,8 @@ internal sealed class TelemetryTest
                         string path = first.Split(' ')[1];
                         while (!string.IsNullOrEmpty(reader.ReadLine())) { }
                         byte[] body;
+                        bool closeDelimited = false;
+                        bool truncate = false;
                         if (path == "/map_info.json")
                         {
                             int gen = Mode == 3 ? 5 + (++generationReads % 2) : Mode == 4 ? 9 : 1;
@@ -69,6 +72,9 @@ internal sealed class TelemetryTest
                             if (Mode == 6) objects = "{}";
                             if (Mode == 7) objects = "{\"objects\":" + objects + "}";
                             if (Mode == 8) objects = "{\"valid\":false,\"objects\":" + objects + "}";
+                            if (Mode == 9) { objects = "null"; truncate = true; }
+                            string overrideBody = ObjectsBody;
+                            if (overrideBody != null) { objects = overrideBody; closeDelimited = true; }
                             body = Encoding.UTF8.GetBytes(objects);
                         }
                         else if (path == "/map.img?gen=1" || path == "/map.img?gen=9")
@@ -77,8 +83,8 @@ internal sealed class TelemetryTest
                             body = Mode == 4 ? new byte[] { 1, 2, 3 } : jpeg;
                         }
                         else throw new Exception("unexpected request: " + path);
-                        byte[] header = Encoding.ASCII.GetBytes("HTTP/1.0 200 OK\r\nContent-Length: " + body.Length
-                                                                + "\r\nConnection: close\r\n\r\n");
+                        string length = closeDelimited ? "" : "Content-Length: " + (body.Length + (truncate ? 1 : 0)) + "\r\n";
+                        byte[] header = Encoding.ASCII.GetBytes("HTTP/1.0 200 OK\r\n" + length + "Connection: close\r\n\r\n");
                         stream.Write(header, 0, header.Length);
                         stream.Write(body, 0, body.Length);
                     }
@@ -91,7 +97,8 @@ internal sealed class TelemetryTest
     }
 
     private static double Now() { return Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency; }
-    private static Dictionary<string, object> Wait(Telemetry source, string status, string imageStatus)
+    private static Dictionary<string, object> Wait(Telemetry source, string status, string imageStatus,
+                                                    Func<Dictionary<string, object>, bool> matches = null)
     {
         var timeout = Stopwatch.StartNew();
         Dictionary<string, object> sample;
@@ -99,13 +106,56 @@ internal sealed class TelemetryTest
         {
             sample = source.Snapshot(Now());
             if ((string)sample["status"] == status && (imageStatus == null ||
-                sample.ContainsKey("map_image_status") && (string)sample["map_image_status"] == imageStatus)) return sample;
+                sample.ContainsKey("map_image_status") && (string)sample["map_image_status"] == imageStatus) &&
+                (matches == null || matches(sample))) return sample;
             Thread.Sleep(20);
         } while (timeout.ElapsedMilliseconds < 6000);
         throw new Exception("Expected " + status + "/" + imageStatus + ", got " + new JavaScriptSerializer().Serialize(sample));
     }
 
     private static void Check(bool result) { if (!result) throw new Exception("Telemetry assertion failed"); }
+
+    private static void CheckResponseTraces(Fixture fixture, Telemetry source, string dir)
+    {
+        var cases = new[] {
+            new { Body = "", Kind = "empty", Status = "no_player" },
+            new { Body = " \t\r\n", Kind = "whitespace", Status = "no_player" },
+            new { Body = "null", Kind = "json_null", Status = "no_player" },
+            new { Body = "\uFEFF \tnull\r\n", Kind = "json_null", Status = "no_player" },
+            new { Body = "[]", Kind = "other", Status = "no_player" },
+            new { Body = "\"null\"", Kind = "other", Status = "no_player" },
+            new { Body = "[{\"icon\":\"Player\",\"x\":0.1,\"y\":0.2,\"name\":\"示例玩家\"}]", Kind = "other", Status = "ok" }
+        };
+        var json = new JavaScriptSerializer();
+        fixture.Mode = 0;
+        for (int i = 0; i < cases.Length; i++)
+        {
+            var item = cases[i];
+            fixture.ObjectsBody = item.Body;
+            int bytes = Encoding.UTF8.GetByteCount(item.Body);
+            var sample = Wait(source, item.Status, "ok", s =>
+                object.Equals(s["objects_body_kind"], item.Kind) && object.Equals(s["objects_response_bytes"], bytes));
+            string run = Path.Combine(dir, "response-" + i);
+            using (var recorder = new EventRecorder(run, "test", delegate { }))
+            {
+                recorder.Mark(1, DateTime.UtcNow, new Dictionary<string, object> {{"telemetry_at_trigger", sample}});
+                recorder.Frame(RecordedFrame.Encode(new byte[16], 2, 2, 8, 1.1, 1.1, sample));
+                recorder.Advance(2);
+            }
+            string trace = File.ReadAllText(Path.Combine(run, "event-000001", "trace.json"));
+            var root = json.Deserialize<Dictionary<string, object>>(trace);
+            var context = (Dictionary<string, object>)root["context"];
+            var files = (Dictionary<string, object>)root["files"];
+            var frame = (Dictionary<string, object>)files["after-00"];
+            foreach (Dictionary<string, object> saved in new[] {context["telemetry_at_trigger"], frame["telemetry"]})
+                Check(object.Equals(saved["objects_response_bytes"], bytes) && object.Equals(saved["objects_body_kind"], item.Kind));
+        }
+        fixture.ObjectsBody = null;
+        fixture.Mode = 9;
+        var partial = Wait(source, "no_player", "ok", s => object.Equals(s["objects_body_kind"], "read_error"));
+        Check(object.Equals(partial["objects_response_bytes"], 4));
+        Console.WriteLine("Verified response byte counts and kinds in trigger and frame trace.json snapshots, including close-delimited bodies and a truncated read.");
+    }
     public static void Main()
     {
         string dir = Path.Combine(Path.GetTempPath(), "wtmd-telemetry-" + Guid.NewGuid().ToString("N"));
@@ -151,6 +201,7 @@ internal sealed class TelemetryTest
                 Check(Wait(source, "ok", "invalid_image")["map_image_sha256"] == null);
                 fixture.Mode = 5;
                 Check((string)Wait(source, "no_player", "ok")["player_status"] == "bad_json");
+                CheckResponseTraces(fixture, source, dir);
             }
             Console.WriteLine("8111 telemetry, stale/future rejection, map changes, invalid data, JPEG-to-PNG and SHA-256 passed.");
         }

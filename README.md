@@ -24,6 +24,18 @@ DXGI 只截取屏幕上可见的游戏客户区。盖在游戏上的通知、置
 
 每次点标的控制台输出也会显示当时的底图与本人位置状态。只要地图边界有效且底图下载成功，即使玩家列表暂时不可读，批次仍会保存底图。此时快照的 `status` 为 `no_player`，`player_xy` 为空，读取错误可在 `player_status` 查看。
 
+在 `trace.json` 的 `context.telemetry_at_trigger` 和 `files.<帧名>.telemetry` 中，`objects_response_bytes` 统计采集器从 `/map_obj.json` 的 HTTP 200 正文实际读到的字节数。对应的 `objects_body_kind` 取值如下。
+
+| 值 | 含义 |
+| --- | --- |
+| `empty` | 正文完整读完，共 0 字节 |
+| `whitespace` | 正文只有空白字符 |
+| `json_null` | 正文是 JSON 字面值 `null`，两端可有空白 |
+| `other` | 其他已读完的正文，包括正常玩家列表、空数组和格式错误的内容 |
+| `read_error` | 正文读取未完成，字节数为已读部分 |
+
+字节数包括空白和 UTF-8 字节序标记。缺少这两个字段表示该快照没有可记录的响应正文诊断。
+
 ## 构建和验证
 
 在安装了 .NET Framework 4.8、Visual Studio C++ x64 工具和 Windows SDK 的电脑上，在已加载 x64 C++ 工具链的 PowerShell 中切换到项目目录，执行以下命令。也可用环境变量 `WTMD_ZIG` 指向 `zig.exe` 的完整路径，以 Zig 编译 C++ DLL。

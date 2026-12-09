@@ -14,7 +14,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'RecordingCheck compiler failed.' }
     & $writer --self-test (Join-Path $folder ([Guid]::NewGuid().ToString('N')))
     if ($LASTEXITCODE -ne 0) { throw 'Recording self-test failed.' }
-    & $compiler @options "/out:$map" src\Telemetry.cs tests\TelemetryTest.cs
+    & $compiler @options "/out:$map" src\Telemetry.cs src\Recording.cs tests\TelemetryTest.cs
     if ($LASTEXITCODE -ne 0) { throw 'TelemetryTest compiler failed.' }
     & $map
     if ($LASTEXITCODE -ne 0) { throw 'Loopback telemetry test failed.' }

@@ -31,6 +31,19 @@ namespace WTMapRecorder
             internal Dictionary<string, object> Payload;
         }
 
+        private sealed class ObjectsResponse
+        {
+            internal int BytesRead;
+            internal string BodyKind;
+
+            internal void Classify(string text)
+            {
+                if (BytesRead == 0) BodyKind = "empty";
+                else if (text.Length > 0 && String.IsNullOrWhiteSpace(text)) BodyKind = "whitespace";
+                else if (text.Trim() == "null") BodyKind = "json_null";
+            }
+        }
+
         private readonly string mapDirectory, endpoint;
         private readonly object sync = new object();
         private readonly List<Observation> history = new List<Observation>(32);
@@ -114,6 +127,7 @@ namespace WTMapRecorder
             double observed;
             Dictionary<string, object> sample;
             Dictionary<string, object> info = null;
+            var objects = new ObjectsResponse();
             try
             {
                 info = MapInfo();
@@ -121,7 +135,7 @@ namespace WTMapRecorder
                 double begin = Now();
                 double[] player = null;
                 string playerError = null, objectsShape = null;
-                try { player = ReadPlayer(GetJson("/map_obj.json"), out objectsShape); }
+                try { player = ReadPlayer(GetJson("/map_obj.json", objects), out objectsShape); }
                 catch (Unavailable ex) { playerError = ex.Message; }
                 double end = Now();
                 // Keep the map usable when player data is missing, but never
@@ -144,6 +158,11 @@ namespace WTMapRecorder
                 observed = Now();
                 sample = Status(ex.Message);
             }
+            if (objects.BodyKind != null)
+            {
+                sample["objects_response_bytes"] = objects.BytesRead;
+                sample["objects_body_kind"] = objects.BodyKind;
+            }
             lock (sync)
             {
                 if (stopping) return;
@@ -161,7 +180,7 @@ namespace WTMapRecorder
             retryImageAfter = 0;
         }
 
-        private byte[] Get(string path, int limit)
+        private byte[] Get(string path, int limit, ObjectsResponse objects = null)
         {
             var request = (HttpWebRequest)WebRequest.Create(endpoint + path);
             request.Proxy = null;
@@ -180,6 +199,7 @@ namespace WTMapRecorder
                 using (var response = (HttpWebResponse)request.GetResponse())
                 {
                     if (response.StatusCode != HttpStatusCode.OK) throw new Unavailable("http_error");
+                    if (objects != null) objects.BodyKind = "read_error";
                     if (response.ContentLength > limit) throw new Unavailable("oversized");
                     using (Stream input = response.GetResponseStream())
                     using (var output = new MemoryStream())
@@ -190,6 +210,7 @@ namespace WTMapRecorder
                             if (Now() >= deadline) throw new Unavailable("timeout");
                             int n = input.Read(block, 0, block.Length);
                             if (n == 0) break;
+                            if (objects != null) objects.BytesRead += n;
                             if (output.Length + n > limit) throw new Unavailable("oversized");
                             output.Write(block, 0, n);
                         }
@@ -210,10 +231,20 @@ namespace WTMapRecorder
             finally { lock (sync) { activeRequest = null; } }
         }
 
-        private object GetJson(string path)
+        private object GetJson(string path, ObjectsResponse objects = null)
         {
-            byte[] data = Get(path, 512 * 1024);
-            try { return json.DeserializeObject(new UTF8Encoding(false, true).GetString(data)); }
+            byte[] data = Get(path, 512 * 1024, objects);
+            if (objects != null) objects.BodyKind = "other";
+            try
+            {
+                string text = new UTF8Encoding(false, true).GetString(data);
+                if (objects != null)
+                {
+                    if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
+                    objects.Classify(text);
+                }
+                return json.DeserializeObject(text);
+            }
             catch (ArgumentException) { throw new Unavailable("bad_json"); }
             catch (InvalidOperationException) { throw new Unavailable("bad_json"); }
             catch (FormatException) { throw new Unavailable("bad_json"); }
