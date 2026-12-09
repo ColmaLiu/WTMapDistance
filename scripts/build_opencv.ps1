@@ -28,6 +28,7 @@ $options = @(
     '-DWITH_JASPER=OFF', '-DWITH_OPENEXR=OFF', '-DWITH_GDAL=OFF',
     '-DWITH_FFMPEG=OFF', '-DWITH_MSMF=OFF',
     '-DOPENCV_SKIP_PYTHON_LOADER=ON', '-DOPENCV_PYTHON3_INSTALL_PATH=.',
+    '-DOPENCV_LICENSES_INSTALL_PATH=licenses',
     '-DPYTHON3_LIMITED_API=OFF', "-DPYTHON3_EXECUTABLE=$($config[0])",
     "-DPYTHON3_INCLUDE_DIR=$($config[1])", "-DPYTHON3_LIBRARY=$($config[2])",
     "-DPYTHON3_NUMPY_INCLUDE_DIRS=$($config[3])"
@@ -41,6 +42,8 @@ if ($modules.Count -ne 1) { throw "Expected one cv2 extension in $build. Found $
 $null = New-Item -Path $output -ItemType Directory -Force
 Copy-Item -LiteralPath $modules[0].FullName -Destination (Join-Path $output 'cv2.pyd') -Force
 Copy-Item -LiteralPath (Join-Path $sourcePath 'LICENSE') -Destination (Join-Path $output 'OpenCV-LICENSE.txt') -Force
+& cmake --install $build --config MinSizeRel --component licenses --prefix $output
+if ($LASTEXITCODE -ne 0) { throw 'Installing the OpenCV dependency notices failed.' }
 Push-Location -LiteralPath $output
 try {
     & $Python -c "import cv2; from pathlib import Path; assert Path(cv2.__file__).resolve() == Path('cv2.pyd').resolve(); assert cv2.__version__ == '4.14.0'; assert cv2.SIFT_create() and cv2.BFMatcher(); print(cv2.__file__, Path(cv2.__file__).stat().st_size)"
