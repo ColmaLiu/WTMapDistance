@@ -48,9 +48,14 @@ namespace WTMapRecorder
         }
 
         private readonly string mapDirectory, endpoint;
+        private const double ObjectPeriod = 1.0 / 8;
+        private readonly bool pooled;
+        private readonly string connectionGroup = Guid.NewGuid().ToString("N");
+        private ServicePoint servicePoint;
+        private Dictionary<string, object> confirmedMap;
+        private double lastObjectStart;
         private readonly Action<string> report;
         private string lastPlayerStatus;
-        private readonly string objectsConnectionGroup = Guid.NewGuid().ToString("N");
         private readonly object sync = new object();
         private readonly List<Observation> history = new List<Observation>(32);
         private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 512 * 1024, RecursionLimit = 32 };
@@ -61,11 +66,13 @@ namespace WTMapRecorder
         private double retryImageAfter;
         private bool requestIdentity;
 
-        public Telemetry(string runDirectory, Action<string> report = null) : this(runDirectory, 8111, report) { }
+        public Telemetry(string runDirectory, Action<string> report = null, bool pooled = true)
+            : this(runDirectory, 8111, report, pooled) { }
 
         // Tests can host an isolated fixture on an ephemeral loopback port.
-        internal Telemetry(string runDirectory, int port, Action<string> report = null)
+        internal Telemetry(string runDirectory, int port, Action<string> report = null, bool pooled = true)
         {
+            this.pooled = pooled;
             this.report = report;
             mapDirectory = Path.Combine(runDirectory, "maps");
             endpoint = "http://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture);
@@ -102,6 +109,7 @@ namespace WTMapRecorder
             }
             if (request != null) request.Abort();
             if (thread != null) thread.Join();
+            if (servicePoint != null) servicePoint.CloseConnectionGroup(connectionGroup);
         }
 
         public Dictionary<string, object> Snapshot(double monotonicSeconds)
@@ -123,10 +131,23 @@ namespace WTMapRecorder
 
         private void Run()
         {
+            double next = Now();
             while (!stopping)
             {
                 Poll();
-                lock (sync) { if (!stopping) Monitor.Wait(sync, 400); }
+                double now = Now();
+                if (pooled && geometryKey != null)
+                {
+                    // Anchor to the clock, not the response time. Skip missed
+                    // slots after a slow response or map image download.
+                    next += ObjectPeriod;
+                    if (next < now) next += Math.Ceiling((now - next) / ObjectPeriod) * ObjectPeriod;
+                }
+                else next = now + 0.4;
+                lock (sync)
+                {
+                    if (!stopping) Monitor.Wait(sync, Math.Max(1, (int)Math.Ceiling((next - Now()) * 1000)));
+                }
             }
         }
 
@@ -136,12 +157,17 @@ namespace WTMapRecorder
             Dictionary<string, object> sample;
             Dictionary<string, object> info = null;
             var objects = new ObjectsResponse();
+            double? intervalMs = null;
             try
             {
-                info = MapInfo();
+                // The preceding poll's final check can bracket this object
+                // request too. A mismatch discards the sample and the cache.
+                info = confirmedMap ?? MapInfo();
                 string key = json.Serialize(info);
-                objects.RequestIdentity = key == geometryKey && requestIdentity;
+                objects.RequestIdentity = !pooled && key == geometryKey && requestIdentity;
                 double begin = Now();
+                if (lastObjectStart > 0) intervalMs = Math.Round((begin - lastObjectStart) * 1000, 1);
+                lastObjectStart = begin;
                 double[] player = null;
                 string playerError = null, objectsShape = null;
                 try { player = ReadPlayer(GetJson("/map_obj.json", objects), out objectsShape); }
@@ -149,12 +175,15 @@ namespace WTMapRecorder
                 double end = Now();
                 // Keep the map usable when player data is missing, but never
                 // attach either endpoint's response across a map transition.
-                if (json.Serialize(MapInfo()) != key) throw new Unavailable("map_changed");
+                var after = MapInfo();
+                if (json.Serialize(after) != key) throw new Unavailable("map_changed");
                 if (key != geometryKey) ResetMap(key);
+                if (pooled) confirmedMap = after;
                 // Try the other header set on the next regular poll after an
                 // empty body. A valid player list keeps its working profile.
-                requestIdentity = objects.BodyKind == "empty" ? !objects.RequestIdentity :
-                    objects.RequestIdentity && playerError == null;
+                if (!pooled)
+                    requestIdentity = objects.BodyKind == "empty" ? !objects.RequestIdentity :
+                        objects.RequestIdentity && playerError == null;
                 observed = (begin + end) / 2;
                 sample = Status(player == null ? "no_player" : "ok");
                 sample["map"] = info;
@@ -175,7 +204,8 @@ namespace WTMapRecorder
             {
                 sample["objects_response_bytes"] = objects.BytesRead;
                 sample["objects_body_kind"] = objects.BodyKind;
-                sample["objects_request_profile"] = objects.RequestIdentity ? "identity" : "close";
+                sample["objects_request_profile"] = pooled ? "pooled" : objects.RequestIdentity ? "identity" : "close";
+                sample["objects_poll_interval_ms"] = intervalMs;
                 sample["objects_content_length"] = objects.ContentLength >= 0 ? (long?)objects.ContentLength : null;
             }
             lock (sync)
@@ -199,13 +229,14 @@ namespace WTMapRecorder
                 report(String.Format(CultureInfo.InvariantCulture,
                     "8111 已取得本人坐标  x={0:F6}  y={1:F6}", xy[0], xy[1]));
             else if (state == "empty_body")
-                report("8111 本人坐标缺失：/map_obj.json 返回 0 字节。可在游戏中显示助手二维码，用 WT Assistant 打开战术地图，然后观察此处。");
+                report("8111 本人坐标暂缺，/map_obj.json 返回 0 字节。正在继续轮询。");
             else
                 report("8111 本人坐标暂缺  " + state);
         }
 
         private void ResetMap(string key)
         {
+            confirmedMap = null;
             geometryKey = key;
             imageHash = null;
             imageStatus = "pending";
@@ -219,15 +250,14 @@ namespace WTMapRecorder
             request.Proxy = null;
             request.AllowAutoRedirect = false;
             bool identity = objects != null && objects.RequestIdentity;
-            request.KeepAlive = identity;
-            if (identity)
+            request.KeepAlive = pooled || identity;
+            if (request.KeepAlive)
             {
-                request.Headers[HttpRequestHeader.AcceptEncoding] = "identity";
                 request.CachePolicy = new RequestCachePolicy(RequestCacheLevel.BypassCache);
-                // Omit Connection: Close in HTTP/1.1 while still closing this
-                // sampler's connection after the complete response is read.
-                request.ConnectionGroupName = objectsConnectionGroup;
+                request.ConnectionGroupName = connectionGroup;
+                servicePoint = request.ServicePoint;
             }
+            if (identity) request.Headers[HttpRequestHeader.AcceptEncoding] = "identity";
             request.Timeout = request.ReadWriteTimeout = 1000;
             request.MaximumResponseHeadersLength = 32;
             double deadline = Now() + 1.5;
@@ -276,7 +306,7 @@ namespace WTMapRecorder
             catch (ObjectDisposedException) { throw new Unavailable("connection_error"); }
             finally
             {
-                if (identity) request.ServicePoint.CloseConnectionGroup(objectsConnectionGroup);
+                if (identity) request.ServicePoint.CloseConnectionGroup(connectionGroup);
                 lock (sync) { activeRequest = null; }
             }
         }

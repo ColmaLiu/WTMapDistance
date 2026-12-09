@@ -10,13 +10,13 @@
    “正在采样”表示已收到游戏画面。点标后约 0.72 秒结束采样，随即写入该事件的
    event-*/full/*.jpg，控制台会显示 JPG 张数。看到 0 JPG 时请保留该事件的 trace.json。
    启用 8111 时，同一行会显示点标时的底图和本人位置状态。显示“底图 就绪”表示底图已经保存。
-   点标前也可以检查坐标。若控制台显示 /map_obj.json 返回 0 字节，可在游戏的出生界面或设置中
-   显示助手二维码，用官方 WT Assistant 的“战术地图”扫码并保持连接。接口开始提供本人位置时，
+   点标前也可以检查坐标。进入对局后，采集器复用 HTTP 连接，以 8 Hz 为目标轮询 /map_obj.json。
+   服务端关闭连接后会重新连接。接口开始提供本人位置时，
    控制台会自动显示“8111 已取得本人坐标”和首个 x/y；每个采样时刻的坐标随录像写入 trace.json。
    trace.json 的点标和逐帧遥测中，objects_response_bytes 是 /map_obj.json 正文的实际读取字节数。
    objects_body_kind 中 empty 表示 0 字节，whitespace 表示全空白，json_null 表示 JSON 字面值 null。
-   读到 0 字节时，下一轮会自动切换请求方式。objects_request_profile 显示 close 或 identity，
-   objects_content_length 显示服务端声明的正文长度，缺少长度头时为 null。
+   默认的 objects_request_profile 为 pooled。objects_poll_interval_ms 显示相邻对象请求的实际间隔，
+   单位为毫秒；objects_content_length 显示服务端声明的字节数。0 字节响应会继续轮询。
    盖在游戏上的置顶窗口、聊天和叠加层可能入镜。游戏切到后台时暂停采图。
 4. 结束时回到控制台按 Ctrl+C，等它提示“已完成”。压缩 recordings 下整个批次，
    一起保留 maps、event-*/full 和 trace.json。
@@ -25,3 +25,4 @@
     .\record.cmd --hotkey middle
     .\record.cmd --hotkey F8 --output "D:\WT-recordings"
     .\record.cmd --no-telemetry
+    .\record.cmd --map-transport adaptive

@@ -22,7 +22,7 @@ DXGI 只截取屏幕上可见的游戏客户区。盖在游戏上的通知、置
 
 默认从本机 8111 读取地图和本人位置。录像使用 schema 2，每个采样时刻保存一张原分辨率完整游戏客户区 JPG，快照随帧写入。
 
-运行 `record.cmd` 后，控制台会在 8111 本人坐标状态改变时提示。若显示 `/map_obj.json` 返回 0 字节，可在出生界面或游戏设置中显示助手二维码，用官方 WT Assistant 的战术地图扫码并保持连接。有玩家报告连接后对象列表恢复。看到“8111 已取得本人坐标”和具体 x/y 后即可确认当前对局读到了玩家位置。[游戏更新说明](https://warthunder.com/en/game/changelog/current/1863) · [同类空响应的实测反馈](https://forum.warthunder.com/t/the-response-for-127-0-0-1-8111-map-obj-json-in-the-webui-is-empty/355087)
+运行 `record.cmd` 后即可观察 8111。进入对局后，采集器默认通过可复用的 HTTP/1.1 连接，每 125 毫秒向 `/map_obj.json` 请求一次本人位置。地图信息和底图请求共用连接池。服务端关闭连接后会重新连接，遇到慢响应会跳过错过的采样时刻。控制台显示“8111 已取得本人坐标”和具体 x/y 时，说明接口已返回唯一有效的玩家位置。
 
 每次点标的控制台输出也会显示当时的底图与本人位置状态。只要地图边界有效且底图下载成功，即使玩家列表暂时不可读，批次仍会保存底图。此时快照的 `status` 为 `no_player`，`player_xy` 为空，读取错误可在 `player_status` 查看。
 
@@ -38,7 +38,11 @@ DXGI 只截取屏幕上可见的游戏客户区。盖在游戏上的通知、置
 
 字节数包括空白和 UTF-8 字节序标记。缺少这两个字段表示该快照没有可记录的响应正文诊断。
 
-若玩家接口读到 0 字节，下一次正常轮询会切换请求头。快照的 `objects_request_profile` 为 `close` 时发送 `Connection: close`，为 `identity` 时显式请求未压缩的正文，再于读取完成后关闭连接。两种方式交替收到空正文时，本人坐标持续留空。取得有效列表后会沿用成功的方式。`objects_content_length` 是响应头中声明的字节数，缺少长度头时为 `null`。
+默认的 `objects_request_profile` 为 `pooled`，表示允许连接复用。空正文会让当次 `player_xy` 留空，后续请求继续使用同一模式。`objects_poll_interval_ms` 是本次与上次对象请求开始时刻的实际间隔，首次请求为 `null`。`objects_content_length` 是响应头中声明的字节数，缺少长度头时为 `null`。
+
+如需对比请求方式，可运行 `record.cmd --map-transport adaptive`。此模式每轮完成后等待 400 毫秒，读到 0 字节后在 `close` 和 `identity` 请求头之间切换。
+
+若游戏持续返回 0 字节，可以在同一局里观察连接官方 WT Assistant 战术地图前后的变化。有玩家报告连接后对象列表恢复。[游戏更新说明](https://warthunder.com/en/game/changelog/current/1863) · [同类空响应的实测反馈](https://forum.warthunder.com/t/the-response-for-127-0-0-1-8111-map-obj-json-in-the-webui-is-empty/355087)
 
 ## 构建和验证
 

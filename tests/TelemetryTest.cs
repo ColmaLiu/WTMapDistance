@@ -20,14 +20,19 @@ internal sealed class TelemetryTest
         private readonly TcpListener server = new TcpListener(IPAddress.Loopback, 0);
         private readonly byte[] jpeg;
         private readonly Thread thread;
+        private readonly bool keepAlive;
+        internal readonly List<double> ObjectStarts = new List<double>();
+        internal volatile int Connections, ObjectCount;
+        internal int DelayNextObjectMs;
         private int generationReads;
         private volatile bool stop;
         internal volatile int Mode, Images;
         internal volatile string ObjectsBody;
         internal int Port { get { return ((IPEndPoint)server.LocalEndpoint).Port; } }
 
-        internal Fixture()
+        internal Fixture(bool keepAlive = false)
         {
+            this.keepAlive = keepAlive;
             using (var image = new Bitmap(128, 80))
             using (var stream = new MemoryStream())
             {
@@ -46,12 +51,13 @@ internal sealed class TelemetryTest
             {
                 try
                 {
-                    using (var client = server.AcceptTcpClient())
+                    using (var client = Accept())
                     using (var stream = client.GetStream())
                     using (var reader = new StreamReader(stream))
+                    while (!stop)
                     {
                         string first = reader.ReadLine();
-                        if (first == null) continue;
+                        if (first == null) break;
                         string path = first.Split(' ')[1];
                         bool identity = false, close = false;
                         string line;
@@ -72,6 +78,10 @@ internal sealed class TelemetryTest
                         }
                         else if (path == "/map_obj.json")
                         {
+                            ObjectStarts.Add(Now());
+                            ObjectCount = ObjectStarts.Count;
+                            int delay = Interlocked.Exchange(ref DelayNextObjectMs, 0);
+                            if (delay > 0) Thread.Sleep(delay);
                             string self = "{\"icon\":\"PLAYER\",\"x\":0.25,\"y\":0.5,\"name\":\"do-not-record\"}";
                             string objects = Mode == 1 ? "[" + self + "," + self + "]" : "[" + self + "]";
                             if (Mode == 5) objects = "{";
@@ -92,14 +102,24 @@ internal sealed class TelemetryTest
                         }
                         else throw new Exception("unexpected request: " + path);
                         string length = closeDelimited ? "" : "Content-Length: " + (body.Length + (truncate ? 1 : 0)) + "\r\n";
-                        byte[] header = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\n" + length + "Connection: close\r\n\r\n");
+                        bool disconnect = !keepAlive || close || closeDelimited || truncate || Mode == 12;
+                        byte[] header = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\n" + length +
+                            (disconnect ? "Connection: close\r\n" : "") + "\r\n");
                         stream.Write(header, 0, header.Length);
                         stream.Write(body, 0, body.Length);
+                        if (disconnect) break;
                     }
                 }
                 catch (SocketException) { if (!stop) throw; }
                 catch (IOException) { if (stop) return; }
             }
+        }
+        private TcpClient Accept()
+        {
+            var client = server.AcceptTcpClient();
+            client.NoDelay = true;
+            ++Connections;
+            return client;
         }
         public void Dispose() { stop = true; server.Stop(); thread.Join(); }
     }
@@ -157,7 +177,8 @@ internal sealed class TelemetryTest
             var frame = (Dictionary<string, object>)files["after-00"];
             foreach (Dictionary<string, object> saved in new[] {context["telemetry_at_trigger"], frame["telemetry"]})
                 Check(object.Equals(saved["objects_response_bytes"], bytes) && object.Equals(saved["objects_body_kind"], item.Kind) &&
-                      saved["objects_content_length"] == null && object.Equals(saved["objects_request_profile"], sample["objects_request_profile"]));
+                      saved["objects_content_length"] == null && Equals(saved["objects_request_profile"], "pooled") &&
+                      Convert.ToDouble(saved["objects_poll_interval_ms"]) > 0);
         }
         fixture.ObjectsBody = null;
         fixture.Mode = 9;
@@ -184,33 +205,51 @@ internal sealed class TelemetryTest
         fixture.ObjectsBody = null;
         Console.WriteLine("Verified player recovery on an identity-sensitive fixture and fresh no-player snapshots on both empty request profiles.");
     }
+    private static void CheckPooledPolling(string dir)
+    {
+        using (var fixture = new Fixture(keepAlive: true))
+        {
+            var notices = new List<string>();
+            int first;
+            using (var source = new Telemetry(dir, fixture.Port, notices.Add))
+            {
+                fixture.Mode = 11;
+                source.Start();
+                var empty = Wait(source, "no_player", "ok");
+                Check(Equals(empty["objects_request_profile"], "pooled") && Equals(empty["objects_content_length"], 0L)
+                      && Equals(empty["player_status"], "empty_body") && empty["player_xy"] == null
+                      && !empty.ContainsKey("objects_shape"));
+                first = fixture.ObjectCount;
+                Wait(source, "no_player", "ok", s => fixture.ObjectCount >= first + 17);
+                Check(fixture.Connections == 1 && fixture.Images == 1);
+                Interlocked.Exchange(ref fixture.DelayNextObjectMs, 230);
+                Wait(source, "no_player", "ok", s => Convert.ToDouble(s["objects_poll_interval_ms"]) >= 230);
+                fixture.Mode = 12; // The server publishes a player but closes its socket.
+                var valid = Wait(source, "ok", "ok", s => fixture.Connections >= 2);
+                Check(((double[])valid["player_xy"])[0] == .25 && Equals(valid["objects_request_profile"], "pooled"));
+                fixture.Mode = 11;
+                Check(Wait(source, "no_player", "ok")["player_xy"] == null);
+                fixture.Mode = 3;
+                Check(!Wait(source, "map_changed", null).ContainsKey("player_xy"));
+                fixture.Mode = 0;
+                Wait(source, "ok", "ok");
+                CheckResponseTraces(fixture, source, dir);
+            }
+            double hz = 16 / (fixture.ObjectStarts[first + 16] - fixture.ObjectStarts[first]);
+            Check(hz >= 7.5 && hz <= 8.5);
+            Check(notices[0].Contains("0 字节") && notices[1].Contains("x=0.250000  y=0.500000"));
+            Console.WriteLine("Measured {0:F2} object GETs/s over 16 intervals on one TCP connection; verified reconnect, empty-body and map-change recovery.", hz);
+        }
+    }
+
     public static void Main()
     {
         string dir = Path.Combine(Path.GetTempPath(), "wtmd-telemetry-" + Guid.NewGuid().ToString("N"));
         try
         {
-            // Both profiles get Content-Length: 0 until the game begins
-            // publishing its object list. No hotkey or game window is needed.
+            CheckPooledPolling(dir);
             using (var fixture = new Fixture())
-            {
-                var notices = new List<string>();
-                using (var source = new Telemetry(dir, fixture.Port, notices.Add))
-                {
-                    fixture.Mode = 11;
-                    source.Start();
-                    foreach (string profile in new[] {"identity", "close"})
-                    {
-                        var empty = Wait(source, "no_player", "ok", s => Equals(s["objects_request_profile"], profile));
-                        Check(Equals(empty["objects_content_length"], 0L) && Equals(empty["player_status"], "empty_body")
-                              && empty["player_xy"] == null && !empty.ContainsKey("objects_shape"));
-                    }
-                    fixture.Mode = 0;
-                    Wait(source, "ok", "ok");
-                }
-                Check(notices.Count == 2 && notices[0].Contains("0 字节") && notices[1].Contains("x=0.250000  y=0.500000"));
-            }
-            using (var fixture = new Fixture())
-            using (var source = new Telemetry(dir, fixture.Port))
+            using (var source = new Telemetry(dir, fixture.Port, pooled: false))
             {
                 double before = Now();
                 fixture.Mode = 6;
@@ -250,7 +289,6 @@ internal sealed class TelemetryTest
                 Check(Wait(source, "ok", "invalid_image")["map_image_sha256"] == null);
                 fixture.Mode = 5;
                 Check((string)Wait(source, "no_player", "ok")["player_status"] == "bad_json");
-                CheckResponseTraces(fixture, source, dir);
             }
             Console.WriteLine("8111 telemetry, stale/future rejection, map changes, invalid data, JPEG-to-PNG and SHA-256 passed.");
         }
