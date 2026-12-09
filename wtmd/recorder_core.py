@@ -6,7 +6,10 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import sleep
-from typing import Any, Callable
+from typing import Callable
+
+import cv2
+import numpy as np
 
 from . import __version__
 from .capture_quality import FrameStats, StaticSequence
@@ -20,10 +23,29 @@ AFTER = 0.72
 class Sample:
     start: float
     end: float
-    rgb: Any
+    rgb: np.ndarray
+
+
+@dataclass
+class RecordedFrame:
+    start: float
+    end: float
+    shape: tuple[int, int, int]
+    jpeg: bytes
+    blank: bool
     telemetry: dict | None = None
-    client_rgb: Any = None
-    client_jpeg: bytes | None = None
+
+    @classmethod
+    def from_sample(cls, sample: Sample, telemetry: dict | None = None) -> RecordedFrame:
+        """Keep compressed full frames in the pre-roll and queued writer."""
+        rgb = sample.rgb
+        minimum, maximum, _, _ = cv2.minMaxLoc(rgb.reshape(-1))
+        ok, data = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+                                [cv2.IMWRITE_JPEG_QUALITY, 88])
+        if not ok:
+            raise OSError("完整游戏画面编码失败")
+        return cls(sample.start, sample.end, rgb.shape, data.tobytes(),
+                   maximum <= 6 or maximum - minimum <= 3, telemetry)
 
 
 @dataclass
@@ -32,10 +54,9 @@ class Event:
     at: float
     utc: str
     context: dict
-    before: list[Sample]
-    after: list[Sample] = field(default_factory=list)
+    before: list[RecordedFrame]
+    after: list[RecordedFrame] = field(default_factory=list)
     reason: str = ""
-    client_frame: tuple[Sample, Any] | None = None
 
     def quality(self) -> tuple[str, str]:
         issues = [self.reason] if self.reason else []
@@ -56,21 +77,15 @@ class EventBuffer:
 
     def __init__(self, submit: Callable[[Event], None]):
         self.submit = submit
-        self.history: deque[Sample] = deque(maxlen=8)
+        self.history: deque[RecordedFrame] = deque(maxlen=8)
         self.pending: Event | None = None
         self.count = 0
-
-    @property
-    def wants_context(self) -> bool:
-        return self.pending is not None and self.pending.client_frame is None
 
     def mark(self, at: float, utc: str, context: dict) -> None:
         # Key callbacks can arrive while a frame is being grabbed. A frame
         # crossing the key belongs to neither side of the comparison.
         if self.pending is not None:
             self.pending.after[:] = [s for s in self.pending.after if s.end < at]
-            if self.pending.client_frame and self.pending.client_frame[0].end >= at:
-                self.pending.client_frame = None
             self.finish("" if at > self.pending.at + AFTER else "next_marker")
         self.count += 1
         self.pending = Event(
@@ -79,14 +94,11 @@ class EventBuffer:
             [s for s in self.history if at <= s.start and s.end <= at + AFTER],
         )
 
-    def frame(self, sample: Sample) -> None:
-        client, sample.client_rgb = sample.client_rgb, None
+    def frame(self, sample: RecordedFrame) -> None:
         self.history.append(sample)
         event = self.pending
         if event and sample.start >= event.at and sample.end <= event.at + AFTER:
             event.after.append(sample)
-            if client is not None and event.client_frame is None:
-                event.client_frame = sample, client
 
     def advance(self, now: float) -> None:
         if self.pending and now >= self.pending.at + AFTER:
@@ -104,9 +116,7 @@ class EventBuffer:
 
 
 def save_event(run: Path, event: Event, history: StaticSequence | None = None) -> Path:
-    """Publish the event directory only after every source PNG is durable to the OS."""
-    import cv2
-
+    """Publish one original-resolution client JPEG per capture, then its manifest."""
     name = f"event-{event.number:06}"
     staging, final = run / f".{name}.partial", run / name
     staging.mkdir()
@@ -115,62 +125,35 @@ def save_event(run: Path, event: Event, history: StaticSequence | None = None) -
     if event.before:
         frames.append(("baseline", event.before[-1]))
     frames.extend((f"after-{i:02}", s) for i, s in enumerate(event.after))
-    def write_png(path, rgb):
-        ok, payload = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
-                                   [cv2.IMWRITE_PNG_COMPRESSION, 1])
-        if not ok:
-            raise OSError(f"PNG encoding failed: {path.name}")
-        path.write_bytes(payload.tobytes())
-
     stats = FrameStats()
-    client_context = None
-    full_frames = {}
+    if frames:
+        (staging / "full").mkdir()
     for key, s in frames:
-        rgb = s.rgb
-        path = staging / f"{key}.png"
-        write_png(path, rgb)
+        relative = f"full/{key}.jpg"
+        (staging / relative).write_bytes(s.jpeg)
         entry = files[key] = {
-            "path": path.name, "shape": list(rgb.shape),
+            "path": relative, "shape": list(s.shape),
             "offset_ms": round(((s.start + s.end) / 2 - event.at) * 1000, 3),
             "capture_ms": round((s.end - s.start) * 1000, 3),
         }
         if s.telemetry is not None:
             entry["telemetry"] = s.telemetry
-        if s.client_jpeg is not None:
-            dest = staging / "full" / f"{key}.jpg"
-            dest.parent.mkdir(exist_ok=True)
-            dest.write_bytes(s.client_jpeg)
-            full_frames[key] = {"path": f"full/{key}.jpg", "offset_ms": entry["offset_ms"]}
-        stats.add(key, rgb)
-        if event.client_frame and event.client_frame[0] is s:
-            full = event.client_frame[1]
-            write_png(staging / "context.png", full)
-            client_context = {"path": "context.png", "frame": key, "shape": list(full.shape),
-                              "offset_ms": entry["offset_ms"]}
+        stats.add(key, s.jpeg, s.blank)
     status, message = event.quality()
     if stats.blank_frames:
         status, message = "partial", f"{message}, blank_frame"
-    mode = event.context.get("image_mode")
-    if mode == "context" and client_context is None:
-        status, message = "partial", f"{message}, missing_client_context"
-    if mode == "full" and len(full_frames) != len(files):
-        status, message = "partial", f"{message}, missing_full_frames"
     capture_status = status
     quality = stats.report()
     if history is not None:
-        quality["repeated_across_events"] = history.observe(quality["static_roi_sha256"], event.at)
+        quality["repeated_across_events"] = history.observe(quality["static_frame_sha256"], event.at)
     if quality["repeated_across_events"]:
-        status, message = "partial", f"{message}, repeated_static_roi"
+        status, message = "partial", f"{message}, repeated_static_frame"
     trace = {
-        "schema_version": 1, "app_version": __version__, "session_kind": "recording",
+        "schema_version": 2, "app_version": __version__, "session_kind": "recording",
         "session_id": name, "started_at": event.utc, "status": status, "message": message,
         "context": event.context, "files": files, "blank_frames": stats.blank_frames,
         "image_quality": quality, "capture_status": capture_status,
     }
-    if client_context is not None:
-        trace["client_context"] = client_context
-    if full_frames:
-        trace["full_frames"] = full_frames
     (staging / "trace.json").write_text(
         json.dumps(trace, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf-8"
     )
@@ -184,9 +167,9 @@ def save_event(run: Path, event: Event, history: StaticSequence | None = None) -
             if getattr(exc, "winerror", None) not in (5, 32) or attempt == 3:
                 raise
             sleep(0.05 * 2**attempt)
-    print(f"{name}  {status}  {message}  ({len(frames)} PNG)", flush=True)
+    print(f"{name}  {status}  {message}  ({len(frames)} JPG)", flush=True)
     if quality["repeated_across_events"]:
-        print("警告：跨多次标记的小地图逐像素相同；该事件已标记为可疑。请立即核对截图和游戏窗口模式。", flush=True)
-    elif quality["static_roi_sha256"]:
-        print("此次标记前后的小地图完全相同。请查看事件截图，确认小地图位置和游戏画面。", flush=True)
+        print("多次点标录到了完全相同的游戏画面，请核对截图和游戏显示模式。", flush=True)
+    elif quality["static_frame_sha256"]:
+        print("本次点标前后录到的游戏画面完全相同。", flush=True)
     return final

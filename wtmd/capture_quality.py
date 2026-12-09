@@ -1,9 +1,6 @@
-"""Pixel observations for a minimap event, independent of game state."""
+"""Quality of the full client frames stored in a recording."""
 import hashlib
 from dataclasses import dataclass
-
-import numpy as np
-
 
 class FrameStats:
     def __init__(self):
@@ -11,21 +8,16 @@ class FrameStats:
         self.digests = set()
         self.blank_frames = []
 
-    def add(self, key: str, rgb: np.ndarray) -> bool:
+    def add(self, key: str, jpeg: bytes, blank: bool) -> None:
         self.count += 1
-        pixels = np.ascontiguousarray(rgb)
-        digest = hashlib.sha256(str(pixels.shape).encode("ascii"))
-        digest.update(memoryview(pixels))
-        self.digests.add(digest.hexdigest())
-        blank = int(pixels.max()) <= 6 or int(np.ptp(pixels)) <= 3
+        self.digests.add(hashlib.sha256(jpeg).hexdigest())
         if blank:
             self.blank_frames.append(key)
-        return blank
 
     def report(self) -> dict:
         static = self.count >= 2 and len(self.digests) == 1 and not self.blank_frames
-        return {"frames": self.count, "unique_roi_frames": len(self.digests),
-                "static_roi_sha256": next(iter(self.digests)) if static else None,
+        return {"frames": self.count, "unique_frames": len(self.digests),
+                "static_frame_sha256": next(iter(self.digests)) if static else None,
                 "repeated_across_events": False}
 
 

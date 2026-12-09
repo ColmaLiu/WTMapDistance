@@ -3,20 +3,16 @@ from __future__ import annotations
 
 from collections import deque
 from copy import deepcopy
-from dataclasses import dataclass
-from functools import lru_cache
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException
 from io import BytesIO
 import json
 import math
 from pathlib import Path
-import re
 from tempfile import NamedTemporaryFile
 from threading import Event, Lock, Thread
 import time
 
-import numpy as np
 from PIL import Image
 
 
@@ -125,58 +121,6 @@ def _store_png(directory: Path, digest: str, png: bytes) -> None:
             tmp.unlink(missing_ok=True)
 
 
-def _image_digest(snapshot: dict | None) -> str | None:
-    if not isinstance(snapshot, dict) or snapshot.get("map_image_status") != "ok":
-        return None
-    if snapshot.get("status") not in ("ok", "no_player"):
-        return None
-    digest = snapshot.get("map_image_sha256")
-    return digest if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) else None
-
-
-_MAX_MAP_PNG = 16 * 1024 * 1024
-
-
-@lru_cache(maxsize=2)
-def _load_verified_rgb(path: Path, digest: str, mtime_ns: int, size: int) -> np.ndarray:
-    # Include the file revision in the cache key. Check the digest on first use
-    # and again if a user replaces the image while working on a recording.
-    with path.open("rb") as stream:
-        png = stream.read(min(size, _MAX_MAP_PNG) + 1)
-    if len(png) != size or sha256(png).hexdigest() != digest:
-        raise _Unavailable("image_digest_mismatch")
-    return np.asarray(_decode_image(png, ("PNG",)))
-
-
-def load_recorded_map(event_folder: Path, snapshot: dict | None, *,
-                      debug_session: bool = False) -> np.ndarray | None:
-    """Read a map stored with a recorder run or an individual GUI debug session."""
-    digest = _image_digest(snapshot)
-    if digest is None:
-        return None
-    try:
-        folder = event_folder.resolve()
-        run = folder if debug_session else folder.parent
-        directory = run / "maps"
-        path = (directory / (digest + ".png")).resolve()
-        if directory.resolve() != directory or path.parent != directory:
-            return None
-        stat = path.stat()
-        if not 0 < stat.st_size <= _MAX_MAP_PNG or not path.is_file():
-            return None
-        return _load_verified_rgb(path, digest, stat.st_mtime_ns, stat.st_size)
-    except (OSError, RuntimeError, _Unavailable):
-        return None
-
-
-@dataclass
-class _MapImage:
-    geometry: dict
-    digest: str
-    png: bytes
-    rgb: np.ndarray
-
-
 class GameMapSampler:
     """Read-only snapshots of recent 8111 samples. No requests before start()."""
 
@@ -188,7 +132,6 @@ class GameMapSampler:
         self._stop = Event()
         self._lock = Lock()
         self._history = deque(maxlen=32)
-        self._images: deque[_MapImage] = deque(maxlen=2)
         self._thread: Thread | None = None
         self._geometry = None
         self._digest = None
@@ -216,29 +159,6 @@ class GameMapSampler:
                         return {"status": "stale", "age_ms": age}
                     return {**deepcopy(sample), "age_ms": age}
         return {"status": "pending"}
-
-    def _image_for(self, snapshot: dict | None) -> _MapImage | None:
-        digest = _image_digest(snapshot)
-        if digest is None:
-            return None
-        with self._lock:
-            return next((image for image in reversed(self._images)
-                         if image.digest == digest and image.geometry == snapshot.get("map")), None)
-
-    def map_image(self, snapshot: dict | None) -> np.ndarray | None:
-        """Get the read-only RGB map associated with a timestamped snapshot."""
-        image = self._image_for(snapshot)
-        return image.rgb if image is not None else None
-
-    def save_snapshot_map(self, snapshot: dict | None, directory: Path) -> bool:
-        image = self._image_for(snapshot)
-        if image is None:
-            return False
-        try:
-            _store_png(directory, image.digest, image.png)
-            return True
-        except (OSError, _Unavailable):
-            return False
 
     def _run(self):
         while not self._stop.is_set():
@@ -296,9 +216,6 @@ class GameMapSampler:
             digest = sha256(png).hexdigest()
             if self._directory is not None:
                 _store_png(self._directory, digest, png)
-            image = _MapImage(self._geometry, digest, png, np.asarray(pixels))
-            with self._lock:
-                self._images.append(image)
             self._digest = digest
             self._image_status = "ok"
         except _Unavailable as exc:

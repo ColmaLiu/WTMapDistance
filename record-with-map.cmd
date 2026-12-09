@@ -1,2 +1,2 @@
 @echo off
-call "%~dp0record.cmd" --telemetry %*
+call "%~dp0record.cmd" %*

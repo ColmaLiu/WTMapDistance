@@ -1,4 +1,4 @@
-"""Record short, local minimap samples on the game's squad-marker binding."""
+"""Record full game client frames around the game's squad-marker binding."""
 from __future__ import annotations
 
 import argparse
@@ -15,33 +15,19 @@ import uuid
 
 from .cli import configure_console
 from . import __version__
-from .models import MapRoi
-from .recorder_core import AFTER, BEFORE, INTERVAL, EventBuffer, save_event
+from .recorder_core import AFTER, BEFORE, INTERVAL, EventBuffer, RecordedFrame, save_event
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(description="仅在战争雷霆前台时，随小队标记键录下前后的小地图。Ctrl+C 停止。")
+    p = argparse.ArgumentParser(description="在战争雷霆前台点小队标记时，记录按键前后的完整游戏客户区。Ctrl+C 停止。")
     p.add_argument("--output", type=Path, default=Path("recordings"), help="本地输出根目录（默认 recordings）")
     p.add_argument("--hotkey", help="游戏绑定，如 Ctrl+V、F8、middle、x1 或 x2")
-    p.add_argument("--screen", type=int, help="屏幕编号，从 0 开始")
-    p.add_argument("--roi", type=float, nargs=4, metavar=("X", "Y", "W", "H"), help="小地图在所选屏幕上的比例")
-    p.add_argument("--telemetry", action="store_true", help="附带本机游戏地图和自身位置快照")
-    modes = p.add_mutually_exclusive_group()
-    modes.add_argument("--full-frames", action="store_const", const="full", dest="images",
-                       help="标记前后均保留完整游戏客户区 JPG 和无损小地图 PNG（默认）")
-    modes.add_argument("--context-only", action="store_const", const="context", dest="images",
-                       help="保存小地图序列，每个事件另留一张完整游戏图")
-    modes.add_argument("--roi-only", action="store_const", const="roi", dest="images",
-                       help="仅保存小地图，不保留完整游戏画面")
-    p.set_defaults(images="full")
+    p.add_argument("--telemetry", action=argparse.BooleanOptionalAction, default=True,
+                   help="采集本机 8111 地图和本人位置快照（默认开启）")
+    p.add_argument("--full-frames", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--check", action="store_true", help="仅做画面预检，保存两张完整游戏图后退出")
     p.add_argument("--version", action="version", version=f"WTMapRecorder {__version__}")
     return p.parse_args(argv)
-
-
-def check_config(config):
-    if config.screen_index < 0 or not config.map_roi.is_valid():
-        raise ValueError("请指定有效的屏幕编号与位于屏幕内的 --roi X Y W H 比例")
 
 
 def make_listener(binding, on_mark):
@@ -62,43 +48,16 @@ def make_listener(binding, on_mark):
     return keyboard.GlobalHotKeys({key: on_mark}, suppress=False)
 
 
-def encode_client(rgb):
-    """Compress before the pre-roll buffer, so a 4K display cannot fill it with raw frames."""
-    import cv2
-    ok, encoded = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
-                                [cv2.IMWRITE_JPEG_QUALITY, 88])
-    if not ok:
-        raise OSError("完整游戏画面编码失败")
-    return encoded.tobytes()
-
-
 def run(args):
-    from PySide6.QtGui import QGuiApplication
-    from .config import ConfigStore
+    from .config import load_hotkey
     from .recorder_win import GameScreen, NoNewFrame, Unavailable, WindowAPI
     from .capture_quality import StaticSequence
 
-    # Set up Qt before pynput: process DPI awareness must match Qt's screen coordinates.
-    qt = QGuiApplication.instance() or QGuiApplication(["WTMapDistance Recorder"])
-    config = ConfigStore().load()
-    if args.hotkey is not None:
-        if not args.hotkey.strip():
-            raise ValueError("标记键不能为空")
-        config.hotkey = args.hotkey
-    if args.screen is not None:
-        config.screen_index = args.screen
-    if args.roi is not None:
-        config.map_roi = MapRoi(*args.roi)
-    config.restrict_to_game = True
-    check_config(config)
-    game = GameScreen(config, WindowAPI())
-    game.screen()  # Fail immediately for an unavailable display index.
+    game = GameScreen(WindowAPI())
     if args.check:
-        if args.images == "roi":
-            raise ValueError("预检需要保存两张完整游戏图；仅小地图录制请去掉 --check")
         from .capture_check import check_capture
         try:
-            return check_capture(game, qt, args.output)
+            return check_capture(game, args.output)
         finally:
             game.close()
     signals = Queue(maxsize=32)
@@ -114,7 +73,10 @@ def run(args):
             except Full:
                 overflow.set()
 
-    listener = make_listener(config.hotkey, on_mark)
+    hotkey = load_hotkey() if args.hotkey is None else args.hotkey.strip()
+    if not hotkey:
+        raise ValueError("标记键不能为空")
+    listener = make_listener(hotkey, on_mark)
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8]
     root = args.output.resolve() / run_id
     root.mkdir(parents=True, exist_ok=False)
@@ -122,12 +84,11 @@ def run(args):
     if args.telemetry:
         from .game_map import GameMapSampler
         sampler = GameMapSampler(map_dir=root / "maps")
-    description = {"full": "完整游戏画面序列 JPG 及小地图 PNG",
-                   "context": "小地图序列及一张完整游戏图", "roi": "仅小地图 PNG"}[args.images]
+    telemetry_state = "开启" if args.telemetry else "关闭"
     print(f"WTMapRecorder {__version__}   Windows Graphics Capture\n输出目录  {root}\n"
-          f"标记键  {config.hotkey}   屏幕  {config.screen_index}\n{description}。Ctrl+C 停止。", flush=True)
+          f"标记键  {hotkey}   8111 地图采集  {telemetry_state}\n保存完整游戏画面 JPG。Ctrl+C 停止。", flush=True)
 
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="wtmd-png") as pool:
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="wtmd-write") as pool:
         writes = deque()
         history = StaticSequence()
 
@@ -155,13 +116,13 @@ def run(args):
                 except Empty:
                     return
                 if current is None or current.identity != identity:
-                    # Preserve the key as a partial sample when focus/ROI was
+                    # Preserve the key as a partial sample when focus was
                     # lost before it was serviced, but never attach stale pixels.
                     buffer.reset("game_window_changed")
-                    buffer.mark(at, utc, {"config": config.to_dict()})
+                    buffer.mark(at, utc, {"config": {"hotkey": hotkey}, "image_mode": "full"})
                     buffer.reset("no_verified_window")
                     continue
-                context = {"config": config.to_dict(), "capture": current.metadata(), "image_mode": args.images,
+                context = {"config": {"hotkey": hotkey}, "capture": current.metadata(), "image_mode": "full",
                            "timing_ms": {"interval": INTERVAL*1000, "pre": BEFORE*1000, "post": AFTER*1000}}
                 if sampler is not None:
                     context["telemetry_at_trigger"] = sampler.snapshot(at)
@@ -174,7 +135,6 @@ def run(args):
             listener.start()
             while not stop.is_set():
                 tick = monotonic()
-                qt.processEvents()
                 if overflow.is_set():
                     raise RuntimeError("标记键事件队列已满，请使用更快的输出磁盘")
                 if not listener.is_alive():
@@ -188,13 +148,7 @@ def run(args):
                         buffer.reset("game_window_changed")
                         current = target
                     drain_keys()
-                    want_one = args.images == "context" and buffer.wants_context
-                    sample = game.grab(target, include_client=(args.images == "full" or want_one))
-                    if args.images == "full":
-                        if sample.client_rgb is None:
-                            raise Unavailable("未取得同一帧的完整游戏画面")
-                        sample.client_jpeg = encode_client(sample.client_rgb)
-                        sample.client_rgb = None
+                    sample = game.grab(target)
                 except NoNewFrame as exc:
                     drain_keys()
                     buffer.advance(monotonic())
@@ -206,9 +160,8 @@ def run(args):
                     game.close()
                     message(str(exc))
                 else:
-                    if sampler is not None:
-                        sample.telemetry = sampler.snapshot((sample.start + sample.end) / 2)
-                    buffer.frame(sample)
+                    snapshot = sampler.snapshot((sample.start + sample.end) / 2) if sampler else None
+                    buffer.frame(RecordedFrame.from_sample(sample, snapshot))
                     drain_keys()  # Handles keys arriving during the grab.
                     buffer.advance(monotonic())
                     message("正在采样，等待标记键")

@@ -11,7 +11,7 @@ def main():
     archive = exe.with_name("WTMapRecorder-Windows-x64.zip")
     tmp = archive.with_suffix(".zip.tmp")
     with ZipFile(tmp, "w", compression=ZIP_STORED) as z:
-        z.write(exe, "dist/WTMapRecorder.exe")
+        z.write(exe, "WTMapRecorder.exe")
         for name in ("record.cmd", "record-with-map.cmd", "check-capture.cmd", "LICENSE"):
             z.write(root / name, name)
         z.write(root / "docs" / "recorder-quickstart.txt", "使用说明.txt")

@@ -1,4 +1,4 @@
-name: wt-map-distance
+name: wt-map-recorder
 channels:
   - conda-forge
   - defaults

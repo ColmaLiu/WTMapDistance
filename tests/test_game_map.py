@@ -105,46 +105,6 @@ class TestGameMap(unittest.TestCase):
             self.assertEqual(snap["map_image_status"], "invalid_image")
             self.assertEqual(list(Path(root).iterdir()), [])
 
-    def test_in_memory_maps_follow_snapshot_generation_and_limit_history(self):
-        sampler = gm.GameMapSampler(poll_interval=0.15)
-        info = dict(INFO)
-        saved = []
-        # Identical terrain pixels can occur in different map generations.
-        image = BytesIO()
-        Image.new("RGB", (128, 64), (15, 90, 210)).save(image, "PNG")
-        with patch.object(gm, "_json", side_effect=lambda path: info if "info" in path else OBJECTS), \
-                patch.object(gm, "_local_get", return_value=image.getvalue()) as fetch:
-            for generation in (1, 2, 3):
-                info["map_generation"] = generation
-                sampler._poll()
-                sampler._poll()
-                sample = sampler.snapshot(time.monotonic())
-                saved.append(sample)
-                pixels = sampler.map_image(sample)
-                self.assertEqual(pixels[0, 0].tolist(), [15, 90, 210])
-                self.assertFalse(pixels.flags.writeable)
-                self.assertIs(pixels, sampler.map_image(sample))
-            self.assertEqual(fetch.call_count, 3)
-            self.assertIsNone(sampler.map_image(saved[0]))
-            self.assertIsNotNone(sampler.map_image(saved[1]))
-            self.assertIsNone(sampler.map_image(dict(saved[-1], status="stale")))
-            self.assertIsNone(sampler.map_image(dict(saved[-1], map={"map_generation": 100})))
-
-        with tempfile.TemporaryDirectory() as root:
-            event = Path(root) / "event-000002"
-            event.mkdir()
-            self.assertTrue(sampler.save_snapshot_map(saved[-1], event / "maps"))
-            self.assertIsNone(gm.load_recorded_map(event, saved[-1]))
-            pixels = gm.load_recorded_map(event, saved[-1], debug_session=True)
-            self.assertEqual(pixels[0, 0].tolist(), [15, 90, 210])
-            self.assertIs(pixels, gm.load_recorded_map(event, saved[-1], debug_session=True))
-
-            self.assertTrue(sampler.save_snapshot_map(saved[-1], Path(root) / "maps"))
-            self.assertIsNotNone(gm.load_recorded_map(event, saved[-1]))
-            self.assertIsNone(gm.load_recorded_map(event, dict(saved[-1], map_image_sha256="../maps/foo")))
-            (Path(root) / "maps" / (saved[-1]["map_image_sha256"] + ".png")).write_bytes(b"wrong map")
-            self.assertIsNone(gm.load_recorded_map(event, saved[-1]))
-
     def test_requires_one_unambiguous_self_and_finite_coords(self):
         for data in [[], OBJECTS * 2, [{"icon": "Player", "x": True, "y": 0.5}],
                      [{"icon": "Player", "x": 0.0, "y": float("nan")}],

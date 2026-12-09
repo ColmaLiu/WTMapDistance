@@ -1,3 +1,3 @@
-"""War Thunder squad-marker distance overlay."""
+"""War Thunder squad-marker recording tools."""
 
-__version__ = "0.6.0.dev6"
+__version__ = "0.6.0.dev7"

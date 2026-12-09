@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from wtmd.models import AppConfig
 from wtmd.recorder_win import GameScreen, NoNewFrame, Target, Unavailable, WindowAPI
 from wtmd.wgc import NoFrameYet, WindowFrames
 
@@ -36,34 +35,27 @@ def test_native_timestamps_are_delivered_once_and_expired_frames_are_skipped():
 
 
 def test_framed_window_crops_relative_to_client_in_physical_pixels(monkeypatch):
-    t = Target((1, 2), (-20, 40, 80, 60), (2, 4, 12, 16), (300, 200), 1.5)
+    t = Target((1, 2), (-20, 40, 80, 60))
     bgra = np.zeros((85, 84, 4), np.uint8)
     bgra[22:82, 2:82, :3] = (0, 0, 255)
     bgra[28:52, 5:23, :3] = (200, 150, 80)
     api = SimpleNamespace(window_bounds=lambda _: [(-22, 18, 84, 85)])
-    game = GameScreen(AppConfig(), api)
+    game = GameScreen(api)
     monkeypatch.setattr(game, "target", lambda: t)
     monkeypatch.setattr(game, "_read", lambda _: (bgra, 5.0))
-    sample = game.grab(t, include_client=True)
+    sample = game.grab(t)
     assert sample.start == sample.end == 5.0
-    assert sample.client_rgb.shape == (60, 80, 3)
-    assert sample.client_rgb[0, 0].tolist() == [255, 0, 0]
-    assert np.all(sample.rgb == [80, 150, 200])
-    assert np.array_equal(sample.rgb, sample.client_rgb[6:30, 3:21])
-    assert not np.shares_memory(sample.rgb, sample.client_rgb)
-    assert game.grab(t).client_rgb is None
-    game.full_client = True
-    full_sample = game.grab(t)
-    assert full_sample.start == full_sample.end == sample.start
-    assert np.array_equal(full_sample.rgb, sample.client_rgb)
+    assert sample.rgb.shape == (60, 80, 3)
+    assert sample.rgb[0, 0].tolist() == [255, 0, 0]
+    assert np.all(sample.rgb[6:30, 3:21] == [80, 150, 200])
     with pytest.raises(Unavailable):
         game._client_image(bgra[:-1], t)
 
 
 @pytest.mark.skipif(os.name != "nt" or os.getenv("WTMD_TEST_WGC") != "1",
                     reason="requires an interactive Windows desktop and D3D11")
-@pytest.mark.parametrize("full_client", [False, True])
-def test_native_wgc_tracks_a_changing_direct3d_window(monkeypatch, full_client):
+def test_native_wgc_tracks_a_changing_direct3d_window(monkeypatch):
+    pytest.importorskip("PySide6.QtQuick", reason="Optional Direct3D test window fixture")
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QColor, QGuiApplication
     from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
@@ -80,11 +72,8 @@ def test_native_wgc_tracks_a_changing_direct3d_window(monkeypatch, full_client):
     api = WindowAPI()
     rect, origin = wintypes.RECT(), wintypes.POINT()
     assert api.rect(hwnd, ctypes.byref(rect)) and api.origin(hwnd, ctypes.byref(origin))
-    dpr = window.devicePixelRatio()
-    region = (0, 0, 0, 0) if full_client else (48, 30, 60, 40)
-    t = Target((hwnd, os.getpid()), (origin.x, origin.y, rect.right, rect.bottom),
-               region, (rect.right, rect.bottom), dpr)
-    game = GameScreen(AppConfig(), api, full_client=full_client)
+    t = Target((hwnd, os.getpid()), (origin.x, origin.y, rect.right, rect.bottom))
+    game = GameScreen(api)
     # The fixture passes only this process's freshly created window handle.
     monkeypatch.setattr(game, "target", lambda: t)
     stamps = []
@@ -101,17 +90,12 @@ def test_native_wgc_tracks_a_changing_direct3d_window(monkeypatch, full_client):
                 window.requestUpdate()
                 app.processEvents()
                 try:
-                    sample = game.grab(t, include_client=True)
+                    sample = game.grab(t)
                 except NoNewFrame:
-                    # Live captures are timer driven. Let the render thread
-                    # present before polling the nonblocking full-client path.
+                    # Let the render thread present before trying again.
                     sleep(.016)
                     continue
-                if full_client:
-                    assert sample.rgb.shape == (rect.bottom, rect.right, 3)
-                else:
-                    x, y, w, h = t.roi_px
-                    assert np.array_equal(sample.rgb, sample.client_rgb[y:y+h, x:x+w])
+                assert sample.rgb.shape == (rect.bottom, rect.right, 3)
                 h, w = sample.rgb.shape[:2]
                 center = sample.rgb[h//2, w//2].astype(int)
                 latest = center.tolist()
