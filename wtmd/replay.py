@@ -19,9 +19,10 @@ from PIL import Image, ImageDraw
 
 from .cli import configure_console
 from .capture_quality import FrameStats, StaticSequence
-from .detection import detect_player_arrow
-from .measurement import LIVE_POST_DELAYS_MS, best_marker_frame, inspect_scale, select_marker_frame
-from .models import AppConfig, MarkerCandidate, distance_from_pixels
+from .game_map import load_recorded_map
+from .map_registration import MapRegistrar
+from .measurement import LIVE_POST_DELAYS_MS, best_marker_frame, measure_marker, select_marker_frame
+from .models import AppConfig
 from .replay_io import event_file, read_json_object, read_rgb_frame
 
 
@@ -29,20 +30,6 @@ def _number(value: object, name: str) -> float:
     if type(value) not in (int, float) or not math.isfinite(value):
         raise ValueError(f"{name} 必须是有限数值")
     return float(value)
-
-
-def measure_marker(image: np.ndarray, marker: MarkerCandidate, config: AppConfig) -> dict:
-    player = detect_player_arrow(image, marker)
-    scale = inspect_scale(image, config)
-    distance = None
-    if player is not None and scale.meters_per_pixel is not None:
-        distance = distance_from_pixels(player, (marker.x, marker.y), scale.meters_per_pixel)
-    return {
-        "marker_xy": [marker.x, marker.y],
-        "player_xy": player,
-        "distance_m": distance,
-        "scale": asdict(scale),
-    }
 
 
 def _evaluate(label: dict, report: dict, post: dict, measure_frame) -> dict:
@@ -105,7 +92,7 @@ def match_live_frames(offsets: dict[str, float]) -> dict[int, str | None]:
     return {delay: states[best_mask][1].get(delay) for delay in LIVE_POST_DELAYS_MS}
 
 
-def analyze_event(folder: Path, mode: str = "live") -> dict:
+def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None) -> dict:
     if mode not in ("live", "all"):
         raise ValueError("回放模式需要为 live 或 all")
     trace = read_json_object(event_file(folder, "trace.json"))
@@ -220,7 +207,10 @@ def analyze_event(folder: Path, mode: str = "live") -> dict:
             return {}
         if key == report["selected_frame"] and report["measurement"] is not None:
             return report["measurement"]
-        return measure_marker(read_rgb_frame(folder, key, post[key]), marker, config)
+        entry = post[key]
+        snap = entry.get("telemetry")
+        return measure_marker(read_rgb_frame(folder, key, entry), marker, config, telemetry=snap,
+                              map_rgb=load_recorded_map(folder, snap), registration_cache=registration_cache)
 
     if report["selected_frame"] is not None:
         result = report["measurement"] = measure_frame(report["selected_frame"])
@@ -321,9 +311,10 @@ def analyze_path(root: Path, mode: str = "live") -> dict:
     if not folders:
         raise ValueError("目录内没有采集事件")
     events = []
+    registrar = MapRegistrar()
     for folder in folders:
         try:
-            event = analyze_event(folder, mode)
+            event = analyze_event(folder, mode, registration_cache=registrar)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, cv2.error,
                 Image.DecompressionBombError) as exc:
             event = {"error": str(exc), "eligible": False}

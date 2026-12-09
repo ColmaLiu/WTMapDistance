@@ -20,7 +20,10 @@ def yellow_mask(rgb: np.ndarray) -> np.ndarray:
     upper = np.array(YELLOW_HSV_UPPER, dtype=np.uint8)
     mask = cv2.inRange(hsv, lower, upper)
     kernel = np.ones((2, 2), np.uint8)
-    return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    # Opposite anchors keep an even-sized closing kernel from translating
+    # every reported HUD point one pixel to the right and down.
+    dilated = cv2.dilate(mask, kernel, anchor=(1, 1))
+    return cv2.erode(dilated, kernel, anchor=(0, 0))
 
 
 def detect_marker_candidates(rgb: np.ndarray) -> list[MarkerCandidate]:
@@ -72,9 +75,39 @@ def select_new_marker(
     return None
 
 
+def _bright_player_core(rgb, yellow, scale, exclude):
+    # The player's pale core may split the yellow outline into two contours.
+    # Look for a single compact light core bordered by yellow on the same frame.
+    core = ((rgb.min(axis=2) > 155) & (rgb.max(axis=2) > 220)).astype(np.uint8)
+    _, labels, stats, centers = cv2.connectedComponentsWithStats(core)
+    radius = max(2, round(3 * scale))
+    kernel = np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)
+    candidates = []
+    for idx, (x, y, w, h, area) in enumerate(stats[1:], 1):
+        if not (3 * scale <= w <= 18 * scale and 3 * scale <= h <= 18 * scale
+                and 6 * scale**2 <= area <= 100 * scale**2):
+            continue
+        cx, cy = centers[idx]
+        if exclude and hypot(cx - exclude.x, cy - exclude.y) < 16 * scale:
+            continue
+        left, top = max(0, x - radius), max(0, y - radius)
+        region = np.s_[top:y+h+radius, left:x+w+radius]
+        near = cv2.dilate((labels[region] == idx).astype(np.uint8), kernel)
+        ys, xs = np.nonzero((near > 0) & (yellow[region] > 0))
+        if len(xs) < max(6 * scale**2, 0.5 * area):
+            continue
+        rim_x, rim_y = left + xs.mean(), top + ys.mean()
+        if hypot(rim_x - cx, rim_y - cy) <= 3 * scale:
+            candidates.append((float((rim_x + cx) / 2), float((rim_y + cy) / 2)))
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def detect_player_arrow(rgb: np.ndarray, exclude: MarkerCandidate | None = None) -> tuple[float, float] | None:
     mask = yellow_mask(rgb)
     scale = max(rgb.shape[1] / 479.0, 0.5)
+    player = _bright_player_core(rgb, mask, scale, exclude)
+    if player is not None:
+        return player
 
     def find_best(candidate_mask: np.ndarray) -> tuple[float, float] | None:
         contours, _ = cv2.findContours(
@@ -119,6 +152,60 @@ def detect_player_arrow(rgb: np.ndarray, exclude: MarkerCandidate | None = None)
         np.ones((kernel_height, kernel_width), np.uint8),
     )
     return find_best(merged)
+
+
+def _regular_line_spacing(gray: np.ndarray) -> float | None:
+    """Measure one grid axis from long, evenly spaced bright or dark lines."""
+    length = gray.shape[0]
+    if length < 32:
+        return None
+    offset = max(2, round(length / 160))
+    center = gray[offset:-offset].astype(np.float32)
+    contrast = center - (gray[:-2*offset].astype(np.float32) + gray[2*offset:]) * 0.5
+    profile = np.median(contrast, axis=1)
+    best_quality = 0.0
+    best_pitch = None
+    for sign in (-1, 1):
+        signal = profile * sign
+        threshold = max(4.0, float(np.percentile(signal, 99)) * 0.30)
+        peaks = []
+        # Collapse a thick line to one center before testing periodicity.
+        indices = np.flatnonzero(signal > threshold)
+        groups = np.split(indices, np.flatnonzero(np.diff(indices) > 1) + 1)
+        for group in groups:
+            if 0 < len(group) <= 2 * offset:
+                peaks.append(float(np.average(group, weights=signal[group])))
+        if len(peaks) < 4:
+            continue
+        peaks = np.asarray(peaks)
+        for i, start in enumerate(peaks):
+            for pitch in peaks[i+1:] - start:
+                if not max(10, length / 30) <= pitch <= length / 3:
+                    continue
+                slots = np.rint((peaks - start) / pitch)
+                keep = np.abs(peaks - start - slots * pitch) <= max(1.5, 0.025 * pitch)
+                lines, numbers = peaks[keep], slots[keep]
+                # Require consecutive lines over most of the observed axis.
+                if (len(lines) < 4 or lines[-1] - lines[0] < length * 0.55
+                        or not np.all(np.diff(numbers) == 1)):
+                    continue
+                fitted, intercept = np.polyfit(numbers, lines, 1)
+                residual = np.max(np.abs(lines - (intercept + numbers * fitted)))
+                if residual > max(1.0, 0.02 * fitted):
+                    continue
+                strength = np.median(signal[np.rint(lines).astype(int)])
+                quality = len(lines) * float(strength) / (1 + residual / fitted)
+                if quality > best_quality:
+                    best_pitch, best_quality = float(fitted), quality
+    return best_pitch
+
+
+def detect_regular_grid(rgb: np.ndarray) -> tuple[float, float] | None:
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    x_pitch, y_pitch = _regular_line_spacing(gray.T), _regular_line_spacing(gray)
+    if x_pitch is None or y_pitch is None:
+        return None
+    return x_pitch, y_pitch
 
 
 def detect_grid_spacing(rgb: np.ndarray) -> float | None:

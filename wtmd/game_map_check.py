@@ -11,10 +11,11 @@ import sys
 
 import cv2
 
-from .detection import detect_grid_spacing
-from .game_map import _number, _pair
+from .detection import detect_regular_grid
+from .game_map import _number, _pair, load_recorded_map
+from .measurement import inspect_scale, measure_marker
 from .models import AppConfig, MarkerCandidate
-from .replay import analyze_path, measure_marker
+from .replay import analyze_path
 from .replay_io import event_file, read_json_object, read_rgb_frame
 
 
@@ -67,17 +68,22 @@ def _compare(folder: Path, replay: dict) -> dict:
         row.update(point_errors_px=point_errors, point_tolerance_px=tolerance)
         if any(error is None or error > tolerance for error in point_errors.values()):
             return {**row, "reason": "point_label_mismatch"}
+    config = AppConfig.from_dict(trace["context"]["config"])
+    snap = entry.get("telemetry")
     measured = replay["measurement"] if key == replay["selected_frame"] else measure_marker(
-        frame, MarkerCandidate(**obs["selected"]), AppConfig.from_dict(trace["context"]["config"]))
-    row["visual_m"] = measured["distance_m"]
+        frame, MarkerCandidate(**obs["selected"]), config, telemetry=snap, map_rgb=load_recorded_map(folder, snap))
     player_xy = measured["player_xy"]
     if player_xy is None:
         return {**row, "reason": "no_hud_player"}
-    grid_px = detect_grid_spacing(frame)
+    separation = math.dist(player_xy, measured["marker_xy"])
+    visual_scale = inspect_scale(frame, config).meters_per_pixel
+    row["visual_m"] = separation * visual_scale if visual_scale is not None else None
+    pitches = detect_regular_grid(frame)
+    grid_px = mean(pitches) if pitches and math.isclose(*pitches, rel_tol=0.05) else None
     mpp, row["reason"] = candidate_scale(entry.get("telemetry"), grid_px)
     if mpp is not None:
         row.update(grid_px=grid_px, candidate_m_per_px=mpp,
-                   candidate_m=math.dist(player_xy, measured["marker_xy"]) * mpp)
+                   candidate_m=separation * mpp)
     return row
 
 

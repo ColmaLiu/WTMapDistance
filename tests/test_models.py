@@ -12,7 +12,7 @@ def test_distance_from_normalized_uses_each_map_axis() -> None:
 
 
 def test_distance_formatting() -> None:
-    assert format_distance(476) == "标记距离 480 m"
+    assert format_distance(126.7) == "标记距离 127 m"
     assert format_distance(1325) == "标记距离 1.32 km"
 
 

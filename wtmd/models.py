@@ -116,6 +116,6 @@ def distance_from_pixels(
 
 def format_distance(distance_m: float) -> str:
     if distance_m < 1000:
-        rounded = int(round(distance_m / 10.0) * 10)
+        rounded = round(distance_m)
         return f"标记距离 {rounded} m"
     return f"标记距离 {distance_m / 1000.0:.2f} km"

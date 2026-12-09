@@ -20,22 +20,23 @@ from .detection import (
     YELLOW_HSV_UPPER,
     annotate_detection,
     detect_marker_candidates,
-    detect_player_arrow,
     yellow_mask,
 )
 from .hotkey import HotkeyListener, hotkey_to_qt_sequence, validate_hotkey
+from .game_map import GameMapSampler
+from .map_registration import MapRegistrar
 from .main_window import GridCalibrationDialog, MainWindow
-from .measurement import LIVE_POST_DELAYS_MS, inspect_scale, select_marker_frame
+from .measurement import LIVE_POST_DELAYS_MS, measure_marker, select_marker_frame
 from .models import (
     AppConfig,
     DistanceResult,
     MarkerCandidate,
-    distance_from_pixels,
     format_distance,
 )
 from .ocr import isolate_scale_text
 from .overlay import DistanceOverlay, OverlayEditor
 from .platform_win import foreground_process, is_war_thunder_foreground
+from .recorder_core import Sample
 from .recorder_win import GameScreen, Unavailable, WindowAPI
 
 
@@ -60,8 +61,11 @@ class ApplicationController(QObject):
         self._generation = 0
         self._window_api: WindowAPI | None = None
         self._game_screen: GameScreen | None = None
+        self._sampler: GameMapSampler | None = None
+        self._registrar = MapRegistrar()
+        self._trigger_at: float | None = None
         self._busy = False
-        self._post_frames: list[tuple[int, float, np.ndarray]] = []
+        self._post_frames: dict[str, Sample] = {}
         self._monitoring = True
         self._debug_session: DebugSession | None = None
         self._debug_baseline_age_ms: float | None = None
@@ -83,10 +87,12 @@ class ApplicationController(QObject):
         hotkey_display = hotkey_to_qt_sequence(self.config.hotkey)
         self.window.set_hotkey_display(hotkey_display)
         self.hotkey.start()
+        self._start_sampler()
         self.baseline_timer.start()
         self._log(f"已启动。监听 {hotkey_display}，按键会原样传递给游戏。")
 
     def shutdown(self) -> None:
+        self._stop_sampler()
         self._release_game_capture()
         self._cancel_capture("程序退出")
         self.baseline_timer.stop()
@@ -97,14 +103,26 @@ class ApplicationController(QObject):
     def set_monitoring(self, active: bool) -> None:
         self._monitoring = active
         if active:
+            self._start_sampler()
             self.hotkey.start()
             self.baseline_timer.start()
         else:
+            self._stop_sampler()
             self.hotkey.stop()
             self.baseline_timer.stop()
             self._release_game_capture()
             self._cancel_capture("监听已停止")
         self._log("监听已开启" if active else "监听已停止")
+
+    def _start_sampler(self) -> None:
+        if self._sampler is None:
+            self._sampler = GameMapSampler(poll_interval=0.15)
+            self._sampler.start()
+
+    def _stop_sampler(self) -> None:
+        if self._sampler is not None:
+            self._sampler.stop()
+            self._sampler = None
 
     def save_config(self, config: AppConfig) -> None:
         if not config.map_roi.is_valid():
@@ -139,7 +157,7 @@ class ApplicationController(QObject):
             f"提示位置已保存: ({x_ratio:.3f}, {y_ratio:.3f})，缩放 {scale:.2f}x"
         )
 
-    def _capture(self, live: AppConfig | None = None) -> np.ndarray | None:
+    def _capture(self, live: AppConfig | None = None) -> Sample | None:
         # Explicit preview/calibration is user-initiated, often while this
         # window is focused. Automatic game-only capture uses the game's HWND.
         if live is not None and live.restrict_to_game:
@@ -150,13 +168,15 @@ class ApplicationController(QObject):
                 self._release_game_capture()
                 game = self._game_screen = GameScreen(live, self._window_api)
             try:
-                return game.grab(game.target()).rgb
+                return game.grab(game.target())
             except Unavailable:
                 return None
         if live is not None:
             self._release_game_capture()
         live = live or self.window.current_config()
-        return capture_map_roi(live.screen_index, live.map_roi)
+        start = monotonic()
+        rgb = capture_map_roi(live.screen_index, live.map_roi)
+        return Sample(start, monotonic(), rgb) if rgb is not None else None
 
     def _release_game_capture(self) -> None:
         if self._game_screen is not None:
@@ -171,6 +191,7 @@ class ApplicationController(QObject):
         self._post_frames.clear()
         self._busy = False
         self._event_config = None
+        self._trigger_at = None
         self._debug_finalize("cancelled", reason)
         self._debug_session = None
 
@@ -184,8 +205,8 @@ class ApplicationController(QObject):
             return
         frame = self._capture(live)
         if frame is not None and (not live.restrict_to_game or is_war_thunder_foreground()):
-            self._baseline = frame
-            self._baseline_captured_at = monotonic()
+            self._baseline = frame.rgb
+            self._baseline_captured_at = frame.end
             self._baseline_region = (live.screen_index, live.map_roi, live.restrict_to_game)
         else:
             self._baseline = self._baseline_captured_at = self._baseline_region = None
@@ -214,6 +235,7 @@ class ApplicationController(QObject):
             self._debug_baseline_age_ms = round((monotonic() - self._baseline_captured_at) * 1000, 2)
         self._busy = True
         self._event_config = live
+        self._trigger_at = trigger_monotonic
         self._generation += 1
         generation = self._generation
         self._post_frames.clear()
@@ -233,9 +255,10 @@ class ApplicationController(QObject):
         if live.restrict_to_game and not is_war_thunder_foreground():
             self._cancel_capture("截图期间游戏切到后台")
             return
-        captured_at = monotonic()
-        if frame is not None:
-            self._post_frames.append((requested_delay_ms, captured_at, frame))
+        if frame is not None and self._trigger_at is not None and frame.start >= self._trigger_at:
+            if self._sampler is not None:
+                frame.telemetry = self._sampler.snapshot((frame.start + frame.end) / 2)
+            self._post_frames[str(requested_delay_ms)] = frame
         elif self._debug_session:
             self._debug_event(
                 "post_frame_capture_failed",
@@ -253,8 +276,9 @@ class ApplicationController(QObject):
             if not self._post_frames or self._baseline is None:
                 self._fail("黄标出现后截图失败", stage="post_capture")
                 return
-            post = {str(delay): frame for delay, _, frame in self._post_frames}
-            before_candidates, observations, best = select_marker_frame(self._baseline, post.items())
+            before_candidates, observations, best = select_marker_frame(
+                self._baseline, ((key, sample.rgb) for key, sample in self._post_frames.items())
+            )
             if self._debug_session:
                 for observation in observations:
                     after_candidates = observation.candidates
@@ -271,7 +295,8 @@ class ApplicationController(QObject):
             if best is None or best.selected is None:
                 self._fail("未找到新增或移动的黄色感叹号", stage="candidate_selection")
                 return
-            marker, frame, delay_ms, after_candidates = best.selected, post[best.key], int(best.key), best.candidates
+            sample = self._post_frames[best.key]
+            marker, frame, delay_ms, after_candidates = best.selected, sample.rgb, int(best.key), best.candidates
             if self._debug_session:
                 self._debug_event(
                     "marker_selected",
@@ -279,7 +304,7 @@ class ApplicationController(QObject):
                     marker=asdict(marker),
                     choice_count=sum(item.selected is not None for item in observations),
                 )
-            result = self._calculate(frame, marker)
+            result = self._calculate(frame, marker, sample.telemetry)
             if result is None:
                 return
             self._show_result(result)
@@ -307,65 +332,41 @@ class ApplicationController(QObject):
             self._fail(f"识别流程异常: {exc}", stage="exception", finalize_debug=False)
         finally:
             if self._post_frames:
-                self._baseline = self._post_frames[-1][2]
-                self._baseline_captured_at = self._post_frames[-1][1]
+                last = next(reversed(self._post_frames.values()))
+                self._baseline = last.rgb
+                self._baseline_captured_at = last.end
             self._post_frames.clear()
             self._busy = False
             self._event_config = None
+            self._trigger_at = None
             self._debug_session = None
             self._debug_baseline_age_ms = None
 
-    def _calculate(self, frame: np.ndarray, marker: MarkerCandidate) -> DistanceResult | None:
-        visual_player = detect_player_arrow(frame, marker)
-        if visual_player is None:
-            self._debug_event(
-                "player_resolution_failed",
-                visual_player=None,
-                marker=asdict(marker),
-            )
-            self._fail("画面中未识别到玩家箭头", stage="player_resolution")
-            return None
-        player_px = visual_player
-        player_source = "视觉玩家位置"
-
+    def _calculate(
+        self, frame: np.ndarray, marker: MarkerCandidate, telemetry: dict | None = None
+    ) -> DistanceResult | None:
+        config = self._event_config or self.window.current_config()
+        map_rgb = self._sampler.map_image(telemetry) if self._sampler and telemetry else None
+        measurement = measure_marker(frame, marker, config, telemetry=telemetry, map_rgb=map_rgb,
+                                     registration_cache=self._registrar)
+        scale = measurement["scale"]
+        self.window.scale_status.setText(scale["source"] or "未能确定地图尺度")
         if self._debug_session:
-            self._debug_event(
-                "player_resolved",
-                visual_player_px=visual_player,
-                selected_player_px=player_px,
-                source=player_source,
-                frame_size={"width": frame.shape[1], "height": frame.shape[0]},
-            )
-
-        meters_per_pixel, source = self._resolve_pixel_scale(frame)
-        if meters_per_pixel is None:
+            if scale.get("ocr_text") and not (config.force_manual_scale or config.force_manual_grid):
+                self._debug_save_image("ocr-input", isolate_scale_text(frame))
+            self._debug_event("scale_measurements", **scale)
+            self._debug_event("measurement", **measurement)
+        if measurement["player_xy"] is None:
+            self._fail("无法确定玩家位置", stage="player_resolution")
+            return None
+        if measurement["distance_m"] is None:
             self._fail(
                 "无法确定地图比例尺，请校准并启用网格测距",
                 stage="scale_resolution",
             )
             return None
-        distance = distance_from_pixels(player_px, (marker.x, marker.y), meters_per_pixel)
-        if self._debug_session:
-            self._debug_event(
-                "distance_calculated",
-                player_px=player_px,
-                marker_px=(marker.x, marker.y),
-                pixel_distance=hypot(marker.x - player_px[0], marker.y - player_px[1]),
-                meters_per_pixel=meters_per_pixel,
-                distance_m=distance,
-                source=f"{player_source} + {source}",
-            )
-        return DistanceResult(distance, f"{player_source} + {source}", player_px, (marker.x, marker.y))
-
-    def _resolve_pixel_scale(self, frame: np.ndarray) -> tuple[float | None, str]:
-        live = self._event_config or self.window.current_config()
-        reading = inspect_scale(frame, live)
-        if self._debug_session:
-            if not (live.force_manual_scale or live.force_manual_grid):
-                self._debug_save_image("ocr-input", isolate_scale_text(frame))
-            self._debug_event("scale_measurements", **asdict(reading))
-        self.window.scale_status.setText(reading.source or "未能确定地图尺度")
-        return reading.meters_per_pixel, reading.source
+        return DistanceResult(measurement["distance_m"], measurement["source"],
+                              tuple(measurement["player_xy"]), tuple(measurement["marker_xy"]))
 
     def _show_result(self, result: DistanceResult) -> None:
         if self.overlay_editor.editing:
@@ -399,7 +400,9 @@ class ApplicationController(QObject):
             shape=list(self._baseline.shape),
             candidates=[asdict(item) for item in before_candidates],
         )
-        for delay_ms, captured_at, frame in self._post_frames:
+        saved_maps = set()
+        for delay_ms, sample in self._post_frames.items():
+            frame = sample.rgb
             key = f"after-{delay_ms}ms"
             candidates = detect_marker_candidates(frame)
             self._debug_save_rgb(key, frame)
@@ -408,10 +411,18 @@ class ApplicationController(QObject):
                 f"{key}-annotated",
                 annotate_detection(frame, candidates, None, None),
             )
+            telemetry = sample.telemetry
+            digest = telemetry.get("map_image_sha256") if telemetry else None
+            if digest and digest not in saved_maps and self._debug_session and self._sampler:
+                if self._sampler.save_snapshot_map(telemetry, self._debug_session.folder / "maps"):
+                    saved_maps.add(digest)
+                else:
+                    self._debug_event("map_save_failed", map_image_sha256=digest)
             self._debug_event(
                 "post_frame_captured",
-                requested_delay_ms=delay_ms,
-                actual_elapsed_ms=self._debug_elapsed_ms(captured_at),
+                requested_delay_ms=int(delay_ms),
+                actual_elapsed_ms=self._debug_elapsed_ms((sample.start + sample.end) / 2),
+                telemetry=telemetry,
                 shape=list(frame.shape),
                 candidates=[asdict(item) for item in candidates],
             )
@@ -539,17 +550,19 @@ class ApplicationController(QObject):
         return comparisons
 
     def test_current_map(self) -> None:
-        frame = self._capture()
-        if frame is None:
+        sample = self._capture()
+        if sample is None:
             self._fail("无法截取小地图")
             return
+        frame = sample.rgb
         candidates = detect_marker_candidates(frame)
         if not candidates:
             self.window.show_preview(frame)
             self._fail("当前地图中未识别到黄色候选")
             return
         marker = candidates[0]
-        result = self._calculate(frame, marker)
+        telemetry = self._sampler.snapshot((sample.start + sample.end) / 2) if self._sampler else None
+        result = self._calculate(frame, marker, telemetry)
         self.window.show_preview(frame)
         if result:
             self._show_result(result)
@@ -568,11 +581,11 @@ class ApplicationController(QObject):
         )
 
     def calibrate_grid(self) -> None:
-        frame = self._capture()
-        if frame is None:
+        sample = self._capture()
+        if sample is None:
             self._fail("无法截取小地图")
             return
-        dialog = GridCalibrationDialog(frame, self.window)
+        dialog = GridCalibrationDialog(sample.rgb, self.window)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             spacing = dialog.spacing_px()
             self.window.grid_spacing.setValue(spacing)

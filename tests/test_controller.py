@@ -35,7 +35,9 @@ def test_focus_loss_cancels_scheduled_work_and_forgets_baseline(controller, monk
     ticks = {}
     monkeypatch.setattr(module, "QTimer", SimpleNamespace(singleShot=lambda ms, cb: ticks.update({ms: cb})))
     monkeypatch.setattr(module, "is_war_thunder_foreground", lambda: True)
-    monkeypatch.setattr(controller, "_capture", lambda *_: np.zeros((20, 20, 3), np.uint8))
+    now = module.monotonic()
+    monkeypatch.setattr(controller, "_capture", lambda *_: module.Sample(
+        now, now, np.zeros((20, 20, 3), np.uint8)))
     controller._update_baseline()
     controller._on_hotkey()
     assert controller._busy
@@ -46,15 +48,41 @@ def test_focus_loss_cancels_scheduled_work_and_forgets_baseline(controller, monk
     assert not controller._busy and not controller._post_frames and controller._baseline is None
 
 
-def test_player_and_marker_measured_in_same_frame(controller, monkeypatch):
+def test_selected_frame_keeps_its_capture_time_map_and_player(controller, monkeypatch):
     controller._baseline = np.zeros((100, 100, 3), np.uint8)
-    current = np.ones_like(controller._baseline)
+    controller._event_config = AppConfig(restrict_to_game=False)
+    controller._trigger_at = 10.
+    controller._busy = True
+    shots = [module.Sample(t, t, np.full_like(controller._baseline, i + 1))
+             for i, t in enumerate((9.99, 10.12, 10.35))]
+    snapshots = []
+    basemap = np.full((64, 64, 3), 42, np.uint8)
+
+    def snapshot(t):
+        snapshots.append(t)
+        return {"captured_at": t}
+
+    controller._sampler = SimpleNamespace(snapshot=snapshot, stop=lambda: None,
+                                          map_image=lambda s: basemap if s["captured_at"] == 10.12 else None)
+    monkeypatch.setattr(controller, "_capture", lambda *_: shots.pop(0))
+    for delay in (55, 120, 350):
+        controller._capture_post_frame(delay, controller._generation)
+    assert snapshots == [10.12, 10.35]
+    assert list(controller._post_frames) == ["120", "350"]
     marker = MarkerCandidate(70, 80, 20, 20, 200, 4)
+    item = SimpleNamespace(key="120", selected=marker, candidates=[marker])
+    monkeypatch.setattr(module, "select_marker_frame", lambda *_: ([], [item], item))
 
-    def player(image, exclude):
-        assert image is current and exclude == marker
-        return 40, 40
+    def measure(image, selected, config, *, telemetry, map_rgb, registration_cache):
+        assert np.all(image == 2) and selected == marker
+        assert telemetry["captured_at"] == 10.12 and map_rgb is basemap
+        assert registration_cache is controller._registrar
+        return {"distance_m": 100., "player_xy": [40., 40.], "marker_xy": [70., 80.],
+                "source": "8111", "scale": {"source": "8111"}}
 
-    monkeypatch.setattr(module, "detect_player_arrow", player)
-    monkeypatch.setattr(controller, "_resolve_pixel_scale", lambda frame: (2.0, "test"))
-    assert controller._calculate(current, marker).distance_m == 100
+    monkeypatch.setattr(module, "measure_marker", measure)
+    results = []
+    monkeypatch.setattr(controller, "_show_result", results.append)
+    controller._finish_hotkey_capture(controller._generation)
+    assert len(results) == 1 and results[0].distance_m == 100
+    assert controller._baseline_captured_at == 10.35

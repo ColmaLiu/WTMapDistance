@@ -12,8 +12,9 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from wtmd.cli import configure_console
 from wtmd.detection import detect_player_arrow
-from wtmd.measurement import inspect_scale, select_marker_frame
-from wtmd.models import AppConfig, distance_from_pixels
+from wtmd.game_map import load_recorded_map
+from wtmd.measurement import inspect_scale, measure_marker, select_marker_frame
+from wtmd.models import AppConfig
 from wtmd.replay import analyze_event
 from wtmd.replay_io import event_file, read_rgb_frame
 
@@ -35,11 +36,16 @@ def analyze_session(folder: Path) -> dict:
     scale_frame = read_rgb_frame(folder, best.key, files[best.key]) if best else baseline
     context = trace.get("context", {})
     config = AppConfig.from_dict(context.get("live_config", context.get("config")))
-    scale = inspect_scale(scale_frame, config)
-    player = detect_player_arrow(scale_frame, selected)
-    distance = None
-    if selected is not None and player is not None and scale.meters_per_pixel is not None:
-        distance = distance_from_pixels(player, (selected.x, selected.y), scale.meters_per_pixel)
+    if selected is not None:
+        recordings = (item["details"] for item in trace.get("events", [])
+                      if item.get("stage") == "post_frame_captured")
+        telemetry = next((item.get("telemetry") for item in recordings
+                          if best.key == f"after-{item.get('requested_delay_ms')}ms"), None)
+        map_rgb = load_recorded_map(folder, telemetry, debug_session=True) if telemetry else None
+        measurement = measure_marker(scale_frame, selected, config, telemetry=telemetry, map_rgb=map_rgb)
+    else:
+        measurement = {"player_xy": detect_player_arrow(scale_frame),
+                       "scale": asdict(inspect_scale(scale_frame, config)), "distance_m": None}
     return {
         "session": trace.get("session_id"),
         "recorded_status": trace.get("status"),
@@ -47,9 +53,10 @@ def analyze_session(folder: Path) -> dict:
         "frames": [asdict(item) for item in frames],
         "selected_frame": best.key if best else None,
         "selected_marker": asdict(selected) if selected else None,
-        "visual_player": player,
-        "scale": asdict(scale),
-        "distance_m": distance,
+        "visual_player": measurement["player_xy"],  # Historical name in legacy reports.
+        "scale": measurement["scale"],
+        "distance_m": measurement["distance_m"],
+        "measurement": measurement,
     }
 
 

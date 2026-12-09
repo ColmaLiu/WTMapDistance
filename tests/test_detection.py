@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
+import pytest
 
-from wtmd.detection import detect_player_arrow, select_new_marker
+from wtmd.detection import detect_marker_candidates, detect_player_arrow, detect_regular_grid, select_new_marker
 from wtmd.models import MarkerCandidate
 from wtmd.ocr import detect_scale_bar_length
 
@@ -44,3 +45,28 @@ def test_player_arrow_merges_split_yellow_outline() -> None:
     assert player is not None
     assert abs(player[0] - 105) < 2
     assert abs(player[1] - 105) < 2
+
+
+def test_marker_morphology_preserves_center():
+    image = np.zeros((400, 400, 3), dtype=np.uint8)
+    cv2.circle(image, (130, 211), 12, (255, 220, 0), -1)
+    marker, = detect_marker_candidates(image)
+    assert (marker.x, marker.y) == pytest.approx((130, 211))
+
+
+def test_player_light_core_preferred_over_yellow_distractor():
+    image = np.full((480, 479, 3), 128, dtype=np.uint8)
+    yellow = (255, 220, 0)
+    cv2.circle(image, (300, 100), 7, yellow, -1)
+    cv2.rectangle(image, (101, 107), (111, 114), yellow, -1)
+    cv2.rectangle(image, (103, 108), (109, 113), (254, 254, 245), -1)
+    assert detect_player_arrow(image) == pytest.approx((106, 110.5), abs=1)
+
+
+def test_grid_requires_repeated_lines_on_both_axes():
+    image = np.full((300, 300, 3), 128, dtype=np.uint8)
+    image[20::45] = 78
+    assert detect_regular_grid(image) is None
+    image[:, 9::38] = 98
+    image[110:125, 130:180] = 25
+    assert detect_regular_grid(image) == pytest.approx((38, 45), abs=0.2)
