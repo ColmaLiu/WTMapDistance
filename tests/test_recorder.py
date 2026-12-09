@@ -123,10 +123,13 @@ def test_grab_discards_on_focus_change(monkeypatch, focus_changed_at, grabs):
     queried = iter([changed] if focus_changed_at == 0 else [t, changed])
     monkeypatch.setattr(game, "target", lambda: next(queried))
     calls = []
-    monkeypatch.setattr(game, "screen", lambda: SimpleNamespace(grabWindow=lambda *a: calls.append(a)))
+    def read(target):
+        calls.append(target)
+        return None, 1.0
+    monkeypatch.setattr(game, "_read", read)
     with pytest.raises(Unavailable):
         game.grab(t)
-    assert calls == [(10, 40, 40, 20, 20)] * grabs
+    assert calls == [t] * grabs
 
 
 def test_non_game_has_no_capture_target():
@@ -190,14 +193,19 @@ def test_cli_capture_to_disk_with_synthetic_source(monkeypatch, tmp_path, capsys
         def target(self):
             return scope
 
-        def grab(self, _):
+        def close(self):
+            pass
+
+        def grab(self, _, *, include_client=False):
             self.n += 1
             clock[0] += .08
             if self.n == 4:
                 callbacks["mark"]()
             if self.n == 16:
                 callbacks["stop"]()
-            return f(clock[0] + .002)
+            sample = f(clock[0] + .002)
+            sample.client_rgb = sample.rgb.copy() if include_client else None
+            return sample
 
     monkeypatch.setattr(recorder_win, "GameScreen", FakeGame)
 
@@ -212,4 +220,6 @@ def test_cli_capture_to_disk_with_synthetic_source(monkeypatch, tmp_path, capsys
     trace, = tmp_path.glob("*/event-*/trace.json")
     data = json.loads(trace.read_text(encoding="utf-8"))
     assert data["status"] == "complete" and len(data["files"]) >= 8
+    assert data["full_frames"].keys() == data["files"].keys()
+    assert (trace.parent / "full" / "baseline.jpg").is_file()
     assert "telemetry_at_trigger" not in data["context"] and not (trace.parent.parent / "maps").exists()

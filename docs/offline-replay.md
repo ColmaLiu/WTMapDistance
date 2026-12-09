@@ -17,6 +17,10 @@ python -m wtmd.replay ".\recordings" --report replay-results.json
 
 ## 如何读结果
 
+当前采集器每次点标默认在 `full/` 写入按键前后的完整游戏客户区 JPG。事件根目录的 `baseline.png` 与 `after-*.png` 是同帧裁出的小地图，识别只读取这些无损 PNG。`--context-only` 模式额外保存一张 `context.png`；`--roi-only` 不保存整图。早期版本的记录只有小地图，无法事后恢复完整画面。
+
+回放会统计每次事件不同的小地图帧数，并核对同一批次里相隔至少三秒的连续静止事件。若它们一直是逐像素相同的图像，即使旧记录写着 `complete`，批量评估也会排除整组。只出现一次静止可以是真实的静止画面；仅凭画面相同无法断定角色是否在移动。
+
 - `timing_ms` 列出源帧相对按键时间，`frames` 记录各按键后截图内的候选及该帧胜出者。默认 `--mode live` 从录制中为实时界面的 120、220、350 毫秒各匹配一帧，允许相差 55 毫秒。先尽量匹配所有时刻，再最小化总时间误差，同一帧只用一次。`live_slots` 显示实际匹配，缺少时为 null。任一时刻缺帧，此事件仍显示识别结果，但不计入默认评估。回放只能近似实时采样，不能复原当时没有抓到的画面。
 - `selected_frame` 是当前模式选择的帧。另跑一次 `python -m wtmd.replay ".\recordings" --mode all --report all-frames.json` 会在覆盖至约 720 毫秒的全部按键后截图里寻找黄标。若同一事件仅在 all 模式命中，可查看帧时间评估黄标是否出现得较晚。
 - `measurement` 给出选中帧的黄标、玩家位置、比例来源和游戏地图平面距离。`outcome` 指明在哪一步失去信息，如 `no_baseline`、`no_post`、`no_marker`、`no_player` 或 `no_scale`。没有比例仍可以检查黄标识别。

@@ -59,6 +59,7 @@ class ApplicationController(QObject):
         self._event_config: AppConfig | None = None
         self._generation = 0
         self._window_api: WindowAPI | None = None
+        self._game_screen: GameScreen | None = None
         self._busy = False
         self._post_frames: list[tuple[int, float, np.ndarray]] = []
         self._monitoring = True
@@ -86,6 +87,7 @@ class ApplicationController(QObject):
         self._log(f"已启动。监听 {hotkey_display}，按键会原样传递给游戏。")
 
     def shutdown(self) -> None:
+        self._release_game_capture()
         self._cancel_capture("程序退出")
         self.baseline_timer.stop()
         self.hotkey.stop()
@@ -100,6 +102,7 @@ class ApplicationController(QObject):
         else:
             self.hotkey.stop()
             self.baseline_timer.stop()
+            self._release_game_capture()
             self._cancel_capture("监听已停止")
         self._log("监听已开启" if active else "监听已停止")
 
@@ -142,13 +145,23 @@ class ApplicationController(QObject):
         if live is not None and live.restrict_to_game:
             if self._window_api is None:
                 self._window_api = WindowAPI()
-            game = GameScreen(live, self._window_api)
+            game = self._game_screen
+            if game is None or (game.config.screen_index, game.config.map_roi) != (live.screen_index, live.map_roi):
+                self._release_game_capture()
+                game = self._game_screen = GameScreen(live, self._window_api)
             try:
                 return game.grab(game.target()).rgb
             except Unavailable:
                 return None
+        if live is not None:
+            self._release_game_capture()
         live = live or self.window.current_config()
         return capture_map_roi(live.screen_index, live.map_roi)
+
+    def _release_game_capture(self) -> None:
+        if self._game_screen is not None:
+            self._game_screen.close()
+            self._game_screen = None
 
     def _cancel_capture(self, reason: str) -> None:
         if self._busy:
@@ -166,6 +179,7 @@ class ApplicationController(QObject):
             return
         live = self.window.current_config()
         if live.restrict_to_game and not is_war_thunder_foreground():
+            self._release_game_capture()
             self._baseline = self._baseline_captured_at = self._baseline_region = None
             return
         frame = self._capture(live)

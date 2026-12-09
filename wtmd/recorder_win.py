@@ -6,14 +6,18 @@ from ctypes import wintypes as W
 from dataclasses import dataclass
 from math import floor
 from pathlib import PureWindowsPath
-from time import monotonic
 
 from .models import AppConfig
 from .recorder_core import Sample
+from .wgc import NoFrameYet, WindowFrames
 
 
 class Unavailable(Exception):
     """A normal pause. The display or foreground window is unsuitable."""
+
+
+class NoNewFrame(Unavailable):
+    """The configured window is valid; its next WGC frame has not arrived."""
 
 
 class _MonitorInfo(C.Structure):
@@ -45,6 +49,18 @@ class WindowAPI:
         self.origin = _api(user, "ClientToScreen", [W.HWND, C.POINTER(W.POINT)], W.BOOL)
         self.monitor = _api(user, "MonitorFromWindow", [W.HWND, W.DWORD], W.HANDLE)
         self.info = _api(user, "GetMonitorInfoW", [W.HANDLE, C.POINTER(_MonitorInfo)], W.BOOL)
+        self._outer = _api(user, "GetWindowRect", [W.HWND, C.POINTER(W.RECT)], W.BOOL)
+        self._dwm = _api(C.windll.dwmapi, "DwmGetWindowAttribute",
+                         [W.HWND, W.DWORD, C.c_void_p, W.DWORD], C.c_long)
+
+    def window_bounds(self, hwnd):
+        # WGC may include the title bar and visible window borders. Both APIs
+        # report desktop pixel coordinates under Qt's per-monitor DPI awareness.
+        rect = W.RECT()
+        if self._dwm(hwnd, 9, C.byref(rect), C.sizeof(rect)) == 0:  # DWMWA_EXTENDED_FRAME_BOUNDS
+            yield rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+        if self._outer(hwnd, C.byref(rect)):
+            yield rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
 
     def game(self):
         hwnd = self.foreground()
@@ -73,14 +89,27 @@ class Target:
     screen_px: tuple[int, int]
     dpr: float
 
+    @property
+    def roi_px(self):
+        return tuple(_native_px(n, self.dpr) for n in self.rect_dip)
+
     def metadata(self):
         return {"screen_size_px": self.screen_px, "device_pixel_ratio": self.dpr,
-                "window_size_px": self.client[2:], "window_roi_dip": self.rect_dip}
+                "window_size_px": self.client[2:], "window_roi_dip": self.rect_dip,
+                "window_roi_px": self.roi_px, "backend": "windows-graphics-capture"}
 
 
 class GameScreen:
     def __init__(self, config: AppConfig, api: WindowAPI):
         self.config, self.api = config, api
+        self._frames = None
+        self._active_target = None
+
+    def close(self):
+        frames, self._frames = self._frames, None
+        self._active_target = None
+        if frames is not None:
+            frames.close()
 
     def screen(self):
         from PySide6.QtGui import QGuiApplication
@@ -123,19 +152,45 @@ class GameScreen:
         return Target(identity, (origin.x, origin.y, client.right, client.bottom),
                       (x, y, w, h), (width, height), dpr)
 
-    def grab(self, target: Target) -> Sample:
-        from .capture import qimage_to_rgb
+    def _read(self, target):
+        if self._active_target != target:
+            self.close()
+            self._frames = WindowFrames(target.identity[0])
+            self._active_target = target
+        return self._frames.next()
+
+    def _client_image(self, frame, target):
+        cx, cy, cw, ch = target.client
+        h, w = frame.shape[:2]
+        if (w, h) == (cw, ch):
+            return frame
+        for x, y, width, height in self.api.window_bounds(target.identity[0]):
+            dx, dy = cx - x, cy - y
+            if ((w, h) == (width, height) and dx >= 0 and dy >= 0
+                    and dx + cw <= w and dy + ch <= h):
+                return frame[dy:dy + ch, dx:dx + cw]
+        raise Unavailable(f"捕获画面 {w}×{h} 与游戏客户区 {cw}×{ch} 无法对齐，请使用无边框窗口")
+
+    def grab(self, target: Target, *, include_client=False) -> Sample:
+        import cv2
+
         if self.target() != target:
             raise Unavailable("截图前游戏窗口发生变化")
-        start = monotonic()
-        # Always pass the validated HWND, never zero (which would grab the desktop).
-        pixmap = self.screen().grabWindow(target.identity[0], *target.rect_dip)
-        end = monotonic()
+        try:
+            frame, observed = self._read(target)
+        except NoFrameYet as exc:
+            if self.target() != target:
+                raise Unavailable("等待游戏画面期间窗口发生变化") from exc
+            raise NoNewFrame(str(exc)) from exc
+        except Exception as exc:
+            self.close()
+            raise Unavailable(f"无法取得 Windows 图形捕获帧，请检查游戏显示模式。{exc}") from exc
         if self.target() != target:
             raise Unavailable("截图期间游戏窗口发生变化")
-        if pixmap.isNull():
-            raise Unavailable("截图失败，请检查游戏是否处于窗口化或无边框模式")
-        w, h = target.rect_dip[2:]
-        if (pixmap.width(), pixmap.height()) != (_native_px(w, target.dpr), _native_px(h, target.dpr)):
-            raise Unavailable("实际截图尺寸与屏幕缩放不符，请核对显示设置")
-        return Sample(start, end, qimage_to_rgb(pixmap.toImage()))
+        client = self._client_image(frame, target)
+        x, y, w, h = target.roi_px
+        roi = cv2.cvtColor(client[y:y+h, x:x+w], cv2.COLOR_BGRA2RGB)
+        sample = Sample(observed, observed, roi)
+        if include_client:
+            sample.client_rgb = cv2.cvtColor(client, cv2.COLOR_BGRA2RGB)
+        return sample

@@ -14,6 +14,7 @@ import sys
 import uuid
 
 from .cli import configure_console
+from . import __version__
 from .models import MapRoi
 from .recorder_core import AFTER, BEFORE, INTERVAL, EventBuffer, save_event
 
@@ -25,6 +26,16 @@ def parse_args(argv=None):
     p.add_argument("--screen", type=int, help="屏幕编号，从 0 开始")
     p.add_argument("--roi", type=float, nargs=4, metavar=("X", "Y", "W", "H"), help="小地图在所选屏幕上的比例")
     p.add_argument("--telemetry", action="store_true", help="附带本机游戏地图和自身位置快照")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--full-frames", action="store_const", const="full", dest="images",
+                       help="标记前后均保留完整游戏客户区 JPG 和无损小地图 PNG（默认）")
+    modes.add_argument("--context-only", action="store_const", const="context", dest="images",
+                       help="保存小地图序列，每个事件另留一张完整游戏图")
+    modes.add_argument("--roi-only", action="store_const", const="roi", dest="images",
+                       help="仅保存小地图，不保留完整游戏画面")
+    p.set_defaults(images="full")
+    p.add_argument("--check", action="store_true", help="仅做画面预检，保存两张完整游戏图后退出")
+    p.add_argument("--version", action="version", version=f"WTMapRecorder {__version__}")
     return p.parse_args(argv)
 
 
@@ -51,10 +62,21 @@ def make_listener(binding, on_mark):
     return keyboard.GlobalHotKeys({key: on_mark}, suppress=False)
 
 
+def encode_client(rgb):
+    """Compress before the pre-roll buffer, so a 4K display cannot fill it with raw frames."""
+    import cv2
+    ok, encoded = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+                                [cv2.IMWRITE_JPEG_QUALITY, 88])
+    if not ok:
+        raise OSError("完整游戏画面编码失败")
+    return encoded.tobytes()
+
+
 def run(args):
     from PySide6.QtGui import QGuiApplication
     from .config import ConfigStore
-    from .recorder_win import GameScreen, Unavailable, WindowAPI
+    from .recorder_win import GameScreen, NoNewFrame, Unavailable, WindowAPI
+    from .capture_quality import StaticSequence
 
     # Set up Qt before pynput: process DPI awareness must match Qt's screen coordinates.
     qt = QGuiApplication.instance() or QGuiApplication(["WTMapDistance Recorder"])
@@ -71,6 +93,14 @@ def run(args):
     check_config(config)
     game = GameScreen(config, WindowAPI())
     game.screen()  # Fail immediately for an unavailable display index.
+    if args.check:
+        if args.images == "roi":
+            raise ValueError("预检需要保存两张完整游戏图；仅小地图录制请去掉 --check")
+        from .capture_check import check_capture
+        try:
+            return check_capture(game, qt, args.output)
+        finally:
+            game.close()
     signals = Queue(maxsize=32)
     overflow, stop = StopFlag(), StopFlag()
 
@@ -92,18 +122,21 @@ def run(args):
     if args.telemetry:
         from .game_map import GameMapSampler
         sampler = GameMapSampler(map_dir=root / "maps")
-    print(f"输出目录  {root}\n标记键  {config.hotkey}   屏幕  {config.screen_index}\n"
-          "仅保存标记前后的小地图，Ctrl+C 停止并写完已有样本。", flush=True)
+    description = {"full": "完整游戏画面序列 JPG 及小地图 PNG",
+                   "context": "小地图序列及一张完整游戏图", "roi": "仅小地图 PNG"}[args.images]
+    print(f"WTMapRecorder {__version__}   Windows Graphics Capture\n输出目录  {root}\n"
+          f"标记键  {config.hotkey}   屏幕  {config.screen_index}\n{description}。Ctrl+C 停止。", flush=True)
 
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="wtmd-png") as pool:
         writes = deque()
+        history = StaticSequence()
 
         def submit(event):
             # Bound RAM in case the output drive falls behind. Never silently
             # discard a marked event. Timestamp checks expose gaps as partial.
             if len(writes) >= 2:
                 writes.popleft().result()
-            writes.append(pool.submit(save_event, root, event))
+            writes.append(pool.submit(save_event, root, event, history))
 
         buffer = EventBuffer(submit)
         current = None
@@ -128,7 +161,7 @@ def run(args):
                     buffer.mark(at, utc, {"config": config.to_dict()})
                     buffer.reset("no_verified_window")
                     continue
-                context = {"config": config.to_dict(), "capture": current.metadata(),
+                context = {"config": config.to_dict(), "capture": current.metadata(), "image_mode": args.images,
                            "timing_ms": {"interval": INTERVAL*1000, "pre": BEFORE*1000, "post": AFTER*1000}}
                 if sampler is not None:
                     context["telemetry_at_trigger"] = sampler.snapshot(at)
@@ -155,11 +188,22 @@ def run(args):
                         buffer.reset("game_window_changed")
                         current = target
                     drain_keys()
-                    sample = game.grab(target)
+                    want_one = args.images == "context" and buffer.wants_context
+                    sample = game.grab(target, include_client=(args.images == "full" or want_one))
+                    if args.images == "full":
+                        if sample.client_rgb is None:
+                            raise Unavailable("未取得同一帧的完整游戏画面")
+                        sample.client_jpeg = encode_client(sample.client_rgb)
+                        sample.client_rgb = None
+                except NoNewFrame as exc:
+                    drain_keys()
+                    buffer.advance(monotonic())
+                    message(str(exc))
                 except Unavailable as exc:
                     drain_keys()
                     buffer.reset("capture_interrupted")
                     current = None
+                    game.close()
                     message(str(exc))
                 else:
                     if sampler is not None:
@@ -181,9 +225,12 @@ def run(args):
                     while writes:
                         writes.popleft().result()
                 finally:
-                    if sampler is not None:
-                        sampler.stop()
-                    signal.signal(signal.SIGINT, previous_sigint)
+                    try:
+                        game.close()
+                    finally:
+                        if sampler is not None:
+                            sampler.stop()
+                        signal.signal(signal.SIGINT, previous_sigint)
         print(f"已停止，共保存 {buffer.count} 个标记事件。目录  {root}", flush=True)
     return 0
 

@@ -8,6 +8,8 @@ import re
 import sys
 from collections import Counter
 from dataclasses import asdict
+from datetime import datetime
+from itertools import groupby
 from pathlib import Path
 from typing import Iterator
 
@@ -16,6 +18,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .cli import configure_console
+from .capture_quality import FrameStats, StaticSequence
 from .detection import detect_player_arrow
 from .measurement import LIVE_POST_DELAYS_MS, best_marker_frame, inspect_scale, select_marker_frame
 from .models import AppConfig, MarkerCandidate, distance_from_pixels
@@ -133,14 +136,44 @@ def analyze_event(folder: Path, mode: str = "live") -> dict:
         raise ValueError("同一事件中截图区域尺寸变化，无法比较像素")
     report = {
         "session": trace.get("session_id"), "recorded_status": status, "mode": mode,
+        "started_at": trace.get("started_at"),
         "recorded_message": trace.get("message"), "timing_ms": {key: offsets[key] for key in keys},
         "black_frames": [], "baseline_candidates": [], "frames": [], "selected_frame": None,
         "measurement": None, "evaluation": None, "live_slots": {},
     }
+    client = trace.get("client_context")
+    if client is not None:
+        if (not isinstance(client, dict) or client.get("path") != "context.png"
+                or client.get("frame") not in post or client.get("offset_ms") != offsets[client["frame"]]):
+            raise ValueError("整窗截图与小地图帧记录不一致")
+        with Image.open(event_file(folder, "context.png")) as full:
+            if full.format != "PNG" or full.mode != "RGB" or client.get("shape") != [full.height, full.width, 3]:
+                raise ValueError("整窗截图的尺寸或格式与记录不一致")
+        report["client_context"] = client
+    if "full_frames" in trace:
+        full_frames = trace["full_frames"]
+        if not isinstance(full_frames, dict):
+            raise ValueError("整窗画面序列记录格式错误")
+        full_dir = event_file(folder, "full")
+        for key, entry in full_frames.items():
+            if (key not in files or not isinstance(entry, dict) or entry.get("path") != f"full/{key}.jpg"
+                    or entry.get("offset_ms") != offsets[key]):
+                raise ValueError("整窗画面序列与小地图帧记录不一致")
+            with Image.open(event_file(full_dir, f"{key}.jpg")) as full:
+                if full.format != "JPEG":
+                    raise ValueError("整窗画面序列的图片格式错误")
+        report["full_frames"] = full_frames
+    if status == "complete":
+        if context.get("image_mode") == "context" and client is None:
+            raise ValueError("单张整窗模式缺少 context.png 记录")
+        if context.get("image_mode") == "full" and set(trace.get("full_frames", {})) != set(files):
+            raise ValueError("完整游戏画面序列与小地图的帧集合不一致")
+
+    stats = FrameStats()
 
     def usable(key):
         image = read_rgb_frame(folder, key, files[key])
-        if not image.any():
+        if stats.add(key, image):
             report["black_frames"].append(key)
             return None
         return image
@@ -195,15 +228,56 @@ def analyze_event(folder: Path, mode: str = "live") -> dict:
                              "no_scale" if result["distance_m"] is None else "measured")
     # Keep incomplete/black captures visible without treating them as
     # recognition failures or allowing them to inflate true negatives.
-    report["eligible"] = (status == "complete" and baseline is not None and bool(by_key)
+    quality = report["image_quality"] = stats.report()
+    # New traces record cross-event evidence. Recompute the digest first so
+    # replaced PNGs cannot inherit a stale warning from the trace.
+    recorded_quality = trace.get("image_quality") or {}
+    if (quality["static_roi_sha256"] and recorded_quality.get("static_roi_sha256") == quality["static_roi_sha256"]
+            and recorded_quality.get("repeated_across_events") is True):
+        quality["repeated_across_events"] = True
+    timing_ok = status == "complete" or (quality["repeated_across_events"] and trace.get("capture_status") == "complete")
+    report["eligible"] = (timing_ok and baseline is not None and bool(by_key)
                           and not report["black_frames"] and (mode == "all" or all(slots.values())))
+    report["gameplay_verified"] = False
     label_path = event_file(folder, "labels.json")
     if label_path.is_file():
-        report["evaluation"] = _evaluate(read_json_object(label_path), report, post, measure_frame)
+        label = read_json_object(label_path)
+        if type(label.get("gameplay_verified", False)) is not bool:
+            raise ValueError("gameplay_verified 必须为布尔值")
+        report["gameplay_verified"] = label.get("gameplay_verified", False)
+        report["evaluation"] = _evaluate(label, report, post, measure_frame)
         reference = report["evaluation"]["reference_frame"]
         if reference:
             report["evaluation"]["reference_in_window"] = mode == "all" or reference in slots.values()
+    if quality["repeated_across_events"] and not report["gameplay_verified"]:
+        report["eligible"] = False
     return report
+
+
+def mark_repeated_images(events: list[dict]) -> None:
+    """Check older v1 recordings and include the first affected event in each run."""
+    def key(event):
+        return (Path(event["folder"]).parent, event.get("image_quality", {}).get("static_roi_sha256"))
+
+    for (_, digest), group in groupby(events, key):
+        if not digest:
+            continue
+        sequence = StaticSequence()
+        rows = list(group)
+        repeated = False
+        for row in rows:
+            try:
+                instant = datetime.fromisoformat(row["started_at"])
+                seconds = instant.timestamp() if instant.tzinfo is not None else None
+            except (ValueError, TypeError, OverflowError, OSError):
+                seconds = None
+            if sequence.observe(digest, seconds):
+                repeated = True
+        if repeated:
+            for row in rows:
+                row["image_quality"]["repeated_across_events"] = True
+                if not row["gameplay_verified"]:
+                    row["eligible"] = False
 
 
 def summarize(events: list[dict]) -> dict:
@@ -229,6 +303,8 @@ def summarize(events: list[dict]) -> dict:
                          "mean_error": sum(scored) / len(scored) if scored else None}
     return {"events": len(events), "invalid": sum("error" in event for event in events),
             "eligible": sum(bool(event.get("eligible")) for event in events),
+            "static_roi_events": sum(bool(e.get("image_quality", {}).get("static_roi_sha256")) for e in events),
+            "repeated_static_roi_events": sum(bool(e.get("image_quality", {}).get("repeated_across_events")) for e in events),
             "labels_on_eligible": dict(labels), "event_presence": {k: counts[k] for k in ("tp", "fp", "tn", "fn")},
             "reference_frame_errors": errors}
 
@@ -253,6 +329,7 @@ def analyze_path(root: Path, mode: str = "live") -> dict:
             event = {"error": str(exc), "eligible": False}
         event["folder"] = str(folder.relative_to(root))
         events.append(event)
+    mark_repeated_images(events)
     return {"summary": {"mode": mode, "live_tolerance_ms": LIVE_TOLERANCE_MS, **summarize(events)},
             "events": events}
 

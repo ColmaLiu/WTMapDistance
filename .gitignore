@@ -19,6 +19,7 @@ dist/
 *.spec.bak
 debug/
 recordings/
+recordings*.zip
 *.log
 
 # Local visual regression tests and screenshots may contain player information.
