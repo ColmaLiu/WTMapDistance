@@ -37,7 +37,6 @@ from .models import (
     MarkerCandidate,
     format_distance,
 )
-from .ocr import isolate_scale_text
 from .overlay import DistanceOverlay, OverlayEditor
 from .platform_win import foreground_process, is_war_thunder_foreground
 from .recorder_core import Sample
@@ -407,8 +406,6 @@ class ApplicationController(QObject):
         scale = measurement["scale"]
         self.window.scale_status.setText(scale["source"] or "未能确定地图尺度")
         if self._debug_session:
-            if scale.get("ocr_text") and not (config.force_manual_scale or config.force_manual_grid):
-                self._debug_save_image("ocr-input", isolate_scale_text(frame))
             self._debug_event("scale_measurements", **scale)
             self._debug_event("measurement", **measurement)
         if measurement["player_xy"] is None:

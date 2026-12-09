@@ -11,7 +11,6 @@ import numpy as np
 from .detection import detect_grid_spacing, detect_marker_candidates, detect_player_arrow, detect_regular_grid, select_new_marker
 from .map_registration import MapRegistrar
 from .models import AppConfig, MarkerCandidate
-from .ocr import detect_scale_bar_length, read_scale_meters
 
 LIVE_POST_DELAYS_MS = (120, 220, 350)
 
@@ -47,9 +46,6 @@ def select_marker_frame(
 class ScaleReading:
     meters_per_pixel: float | None = None
     source: str = ""
-    ocr_meters: float | None = None
-    ocr_text: str = ""
-    bar_px: float | None = None
     grid_px: float | None = None
     meters_per_pixel_xy: tuple[float, float] | None = None
 
@@ -59,14 +55,9 @@ def _positive(value: float | None) -> bool:
 
 
 def inspect_scale(frame: np.ndarray, config: AppConfig) -> ScaleReading:
-    """Pair a bar label with a bar length, or meters/grid with pixels/grid."""
+    """Return the grid scale when the user has enabled manual calibration."""
     reading = ScaleReading()
     if not (config.force_manual_scale or config.force_manual_grid):
-        reading.ocr_meters, reading.ocr_text = read_scale_meters(frame)
-        reading.bar_px = detect_scale_bar_length(frame)
-        if _positive(reading.ocr_meters) and _positive(reading.bar_px):
-            reading.meters_per_pixel = reading.ocr_meters / reading.bar_px
-            reading.source = f"OCR {reading.ocr_text!r} / 比例尺横线 {reading.bar_px:g} px"
         return reading
 
     if config.force_manual_grid:

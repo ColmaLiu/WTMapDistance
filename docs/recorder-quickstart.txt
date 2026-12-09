@@ -1,6 +1,6 @@
 《战争雷霆》小队标记采集器（Windows x64）
 
-将 ZIP 完整解压到一个可写目录。采集端不需要安装 Python、Tesseract 或其他项目。
+将 ZIP 完整解压到一个可写目录，即可运行其中的独立采集器。
 
 1. 首次使用建议双击 check-capture.cmd。切到机库或试车场，持续移动视角两三秒。
    在 recordings\check-... 中打开 game-2.png 和 roi-2.png，核对完整游戏画面和小地图范围。

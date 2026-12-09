@@ -35,10 +35,10 @@ python -m wtmd.game_map_check ".\recordings" --report grid-results.json
 
 - 可录制自定义小队标记键，默认是 `Ctrl+V`。
 - 从完整游戏客户区自动找到陆战小地图的位置和大小，识别新增的黄色感叹号，并将 8111 本人位置与同帧小地图对齐。
-- 自动读取地图边界换算米数，支持网格、OCR 比例尺和手动标定。
+- 通过 8111 地图边界或网格步长换算米数，也可手动标定每格距离。
 - 提示框支持预览、拖动、缩放，并持久化位置和大小。
 - 可保存完整调试会话，并用脚本离线重放识别流程。
-- 可打包为单个 Windows GUI 可执行文件。使用项目提供的 Conda 环境打包时，会一并包含 Tesseract OCR。
+- 可打包为单个 Windows GUI 可执行文件。
 
 ## 工作原理
 
@@ -47,13 +47,13 @@ python -m wtmd.game_map_check ".\recordings" --report grid-results.json
 3. 按键后在多个时间点截取游戏画面，用 8111 底图的地形在完整客户区内定位小地图，并在同一片区域比较标记动画出现前后的变化。
 4. 图像处理只保留黄色 HSV 区域，再按尺寸、宽高比和轮廓特征筛选感叹号候选。
 5. 程序比较按键前后的候选中心，选出新增或移动的标记，并按该截图的采集时间匹配 8111 快照。程序将 `/map.img` 底图的地形特征与小地图对齐，把 `/map_obj.json` 的本人坐标投影到截图上。本人坐标缺失或过期时，改用该帧的玩家箭头。
-6. 程序用 `/map_info.json` 的地图边界分别换算横、纵方向的米数。底图无法对齐时，先尝试接口的网格步长与截图中重复出现的网格线，再尝试 OCR 读取比例尺。勾选手动网格选项会优先使用填写的标定值。
+6. 程序用 `/map_info.json` 的地图边界分别换算横、纵方向的米数。底图无法对齐时，使用接口的网格步长和画面上可验证的网格间距。两种自动尺度均不可用时，界面提示缺少尺度。勾选手动网格选项会优先使用填写的标定值。
 7. 两个方向的距离合成为游戏地图上的水平直线距离，通过透明置顶窗口显示。实时测距和离线回放共用这套计算逻辑。
 
 ## 系统要求
 
 - 游戏采集使用 Windows Graphics Capture，需要 Windows 10 1903 或更高版本，推荐使用当前版本的 Windows 10 或 Windows 11 x64。
-- 源码可使用 Python 虚拟环境并执行 `python -m pip install -r requirements.txt`。需要 OCR 时另行提供 Tesseract 和英文语言数据，或使用下面的 Conda 环境。单独采集不需要 OCR。
+- 从源码运行可在 Python 虚拟环境中执行 `python -m pip install -r requirements.txt`，也可使用下面的 Conda 环境。
 - 游戏使用窗口化或无边框窗口模式。独占全屏可能导致桌面截图 API 获得黑屏。
 - 当前自动定位面向陆战的北向方形小地图。更改游戏分辨率、HUD 缩放或小地图位置后，程序会按新画面重新定位。
 
@@ -92,11 +92,11 @@ python app.py
 
 每个会话可能包含：
 
-- `trace.json`：设置、前台窗口、显示器和 DPI、截图延迟、识别候选、玩家位置、OCR 结果以及成功或失败阶段。
+- `trace.json` 记录设置、前台窗口、显示器和 DPI、截图延迟、识别候选、玩家位置、地图尺度来源以及成功或失败阶段。
 - `baseline*.png`：按键前的小地图、黄色掩码和候选标注图。
 - `maps/` 保存调试帧引用的 8111 底图。每个按键后截图对应的接口快照记录在 `trace.json` 中。
 - `after-120ms*`、`after-220ms*`、`after-350ms*`：按键后的截图及中间识别结果。
-- `ocr-input.png`、`selected-annotated.png`：OCR 输入和最终选择标注图，流程到达相应阶段时生成。
+- `selected-annotated.png` 显示最终选中的黄标和玩家位置。
 - `debug-index.jsonl`：位于调试根目录，汇总各次会话和结果。
 
 使用当前代码离线重放会话：
@@ -115,7 +115,7 @@ python -s -m pytest -q tests
 
 ## 打包 Windows 可执行文件
 
-仅构建独立采集器，无需 Tesseract。输出为 `dist\WTMapRecorder.exe`。
+使用下面的命令构建独立采集器，输出为 `dist\WTMapRecorder.exe`。
 
 ```powershell
 python -s -m PyInstaller --noconfirm WTMapRecorder.spec
@@ -124,15 +124,13 @@ python scripts/package_recorder.py
 
 第二条命令生成 `dist\WTMapRecorder-Windows-x64.zip`，内含双击启动器和简明使用说明。将压缩包完整解压到有写权限的目录即可在另一台 Windows x64 电脑上采集。
 
-构建带 OCR 的实时测距界面请在 Conda 环境中运行下面的命令。
+在已安装项目依赖的环境中运行下面的命令，构建实时测距程序。
 
 ```powershell
 python -s -m PyInstaller --noconfirm --clean WTMapDistance.spec
 ```
 
 输出文件位于 `dist\WTMapDistance.exe`。
-
-`WTMapDistance.spec` 是 PyInstaller 的构建配置，不是程序运行时配置。它指定 `app.py` 为入口、添加项目根目录搜索路径、声明 Windows 热键监听所需的隐藏导入，并从当前 Conda 环境中收集 Tesseract、相关 DLL 和英文 OCR 数据。因此，当前如需生成内置 OCR 的单文件程序，应使用 `environment.yml` 创建的 Conda 环境执行打包。这个文件经过项目定制，应提交到 Git，而 `build` 和 `dist` 目录不应提交。
 
 ## 项目结构
 

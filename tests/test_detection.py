@@ -6,7 +6,6 @@ import pytest
 
 from wtmd.detection import detect_marker_candidates, detect_player_arrow, detect_regular_grid, select_new_marker
 from wtmd.models import MarkerCandidate
-from wtmd.ocr import detect_scale_bar_length
 
 
 def test_select_new_marker_ignores_stationary_candidates() -> None:
@@ -27,13 +26,6 @@ def test_select_new_marker_rejects_moving_low_confidence_arrow() -> None:
     arrow = MarkerCandidate(100, 100, 13, 12, 52, 2.31)
     moved_arrow = MarkerCandidate(105, 100, 13, 12, 52, 2.35)
     assert select_new_marker([arrow], [moved_arrow]) is None
-
-
-def test_scale_bar_ignores_longer_map_line_above_scale_label() -> None:
-    image = np.full((480, 479, 3), 128, dtype=np.uint8)
-    cv2.rectangle(image, (373, 441), (478, 447), (0, 0, 0), thickness=-1)
-    cv2.rectangle(image, (379, 476), (444, 478), (0, 0, 0), thickness=-1)
-    assert detect_scale_bar_length(image) == 66
 
 
 def test_player_arrow_merges_split_yellow_outline() -> None:

@@ -12,20 +12,18 @@ def _unexpected(*_):
     pytest.fail("measurement used an unrelated source of scale")
 
 
-@pytest.mark.parametrize("meters,length,expected", [(250, 50, 5), (None, 50, None),
-                                                   (250, None, None), (float("nan"), 50, None)])
-def test_automatic_scale_requires_both_halves_of_the_bar(monkeypatch, meters, length, expected):
-    monkeypatch.setattr(m, "read_scale_meters", lambda _: (meters, "scale label"))
-    monkeypatch.setattr(m, "detect_scale_bar_length", lambda _: length)
+def test_automatic_mode_without_telemetry_reports_no_scale(monkeypatch):
     monkeypatch.setattr(m, "detect_grid_spacing", _unexpected)
-    assert m.inspect_scale(frame, AppConfig()).meters_per_pixel == expected
+    monkeypatch.setattr(m, "detect_player_arrow", lambda *_: (20, 20))
+    marker = MarkerCandidate(50, 60, 20, 20, 200, 4)
+    result = m.measure_marker(frame, marker, AppConfig(manual_scale_m=200, manual_grid_px=50))
+    assert result["distance_m"] is None
+    assert result["scale"]["meters_per_pixel"] is None
 
 
 @pytest.mark.parametrize("manual,spacing,expected", [(True, 40, 5), (False, 50, 4),
                                                       (True, 0, None), (False, None, None)])
 def test_grid_method_pairs_meters_per_cell_with_pixels_per_cell(monkeypatch, manual, spacing, expected):
-    monkeypatch.setattr(m, "read_scale_meters", _unexpected)
-    monkeypatch.setattr(m, "detect_scale_bar_length", _unexpected)
     monkeypatch.setattr(m, "detect_grid_spacing", _unexpected if manual else lambda _: spacing)
     config = AppConfig(force_manual_scale=True, force_manual_grid=manual,
                        manual_scale_m=200, manual_grid_px=spacing or 0)
@@ -81,7 +79,6 @@ def test_older_pose_falls_back_to_arrow_and_respects_manual_scale(monkeypatch, m
 def test_unregistered_map_needs_recent_consistent_grid(monkeypatch, map_sample, age, pitch, expected):
     monkeypatch.setattr(m, "detect_player_arrow", lambda *_: (20, 20))
     monkeypatch.setattr(m, "detect_regular_grid", lambda _: pitch)
-    monkeypatch.setattr(m, "inspect_scale", lambda *_: m.ScaleReading())
     map_sample["age_ms"] = age
     marker = MarkerCandidate(50, 60, 20, 20, 200, 4)
     result = m.measure_marker(frame, marker, AppConfig(), telemetry=map_sample)

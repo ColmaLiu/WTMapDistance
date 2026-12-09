@@ -5,8 +5,6 @@ channels:
 dependencies:
   - python=3.11
   - pip
-  - libcurl
   - numpy=2.2
-  - tesseract
   - pip:
       - -r requirements.txt

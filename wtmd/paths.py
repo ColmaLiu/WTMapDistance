@@ -11,11 +11,6 @@ def project_root() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
-def resource_path(relative: str) -> Path:
-    bundle_root = Path(getattr(sys, "_MEIPASS", project_root()))
-    return bundle_root / relative
-
-
 def app_data_dir() -> Path:
     base = Path(os.environ.get("LOCALAPPDATA", project_root()))
     target = base / "WTMapDistance"

@@ -121,7 +121,7 @@ def main(argv=None):
     from .cli import configure_console
 
     configure_console()
-    parser = argparse.ArgumentParser(description="离线比较 War Thunder HUD 尺度和 8111 网格步长")
+    parser = argparse.ArgumentParser(description="离线比较采集时启用的手动网格标定和 8111 网格步长")
     parser.add_argument("folder", type=Path, help="单个采集事件、单次采集或整个数据集")
     parser.add_argument("--report", type=Path, help="把每个事件的结果写入一个新 JSON 文件")
     args = parser.parse_args(argv)
