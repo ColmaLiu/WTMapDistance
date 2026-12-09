@@ -6,7 +6,7 @@ from dataclasses import replace
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
-    QCheckBox, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
+    QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
     QKeySequenceEdit, QLabel, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
@@ -77,12 +77,21 @@ class SettingsPage(QWidget):
         self.hotkey_edit.setMaximumWidth(216)
         self.hotkey_edit.setToolTip("点击后按下游戏里的小队标记键，清空后使用 Ctrl+V。")
         self.restrict_game = QCheckBox("仅在游戏位于前台时响应")
+        self.capture_method = QComboBox()
+        self.capture_method.addItem("无黄框 · 前台游戏画面", "dxgi")
+        self.capture_method.addItem("窗口捕获 · WGC", "wgc")
+        self.capture_method.setToolTip("无黄框模式读取显示器上可见的游戏客户区。游戏被其他窗口遮挡时可使用窗口捕获。")
         self.debug_enabled = QCheckBox("保存每次标记的调试会话")
         self.screen_index = QSpinBox()
         self.screen_index.setRange(0, 8)
         self.screen_index.setToolTip("显示器从 0 开始编号。游戏内距离提示和备用截图区域都使用所选显示器。")
         basic.addRow("小队标记键", self.hotkey_edit)
+        basic.addRow("截图方式", self.capture_method)
         basic.addRow("热键范围", self.restrict_game)
+        self.capture_method.currentIndexChanged.connect(
+            lambda: basic.setRowVisible(self.restrict_game, self.capture_method.currentData() == "wgc")
+        )
+        basic.setRowVisible(self.restrict_game, False)
         basic.addRow("提示显示器", self.screen_index)
         basic.addRow("调试记录", self.debug_enabled)
 
@@ -152,6 +161,7 @@ class SettingsPage(QWidget):
         self.force_manual_scale.toggled.connect(self._update_manual_fields)
         self.force_manual_grid.toggled.connect(self._update_manual_fields)
         self.hotkey_edit.keySequenceChanged.connect(self._edited)
+        self.capture_method.currentIndexChanged.connect(self._edited)
         for box in (self.restrict_game, self.debug_enabled, self.force_manual_scale, self.force_manual_grid):
             box.toggled.connect(self._edited)
         for spin in (self.screen_index, self.manual_scale, self.grid_spacing, *self._roi_inputs.values()):
@@ -169,6 +179,7 @@ class SettingsPage(QWidget):
                     manual_grid_px=self.grid_spacing.value(), force_manual_scale=self.force_manual_scale.isChecked(),
                     force_manual_grid=self.force_manual_grid.isChecked(), screen_index=self.screen_index.value(),
                     restrict_to_game=self.restrict_game.isChecked(), debug_enabled=self.debug_enabled.isChecked(),
+                    capture_method=self.capture_method.currentData(),
                     **{key: field.value() for key, field in self._roi_inputs.items()})
 
     def apply_config(self, config: AppConfig) -> None:
@@ -183,6 +194,7 @@ class SettingsPage(QWidget):
             self._update_manual_fields()
             _load_number(self.screen_index, self._base, "screen_index")
             self.restrict_game.setChecked(config.restrict_to_game)
+            self.capture_method.setCurrentIndex(self.capture_method.findData(config.capture_method))
             self.debug_enabled.setChecked(config.debug_enabled)
             for key, field in self._roi_inputs.items():
                 _load_number(field, self._base.map_roi, key)

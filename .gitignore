@@ -17,6 +17,9 @@ venv/
 build/
 dist/
 *.spec.bak
+wtmd/wtmd_dxgi.dll
+wtmd/wtmd_dxgi.lib
+wtmd/wtmd_dxgi.pdb
 debug/
 recordings/
 recordings*.zip

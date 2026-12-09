@@ -93,6 +93,18 @@ def test_clearing_hotkey_displays_default_after_save(page):
     assert page.hotkey_edit.keySequence().toString() == "Ctrl+V"
 
 
+def test_capture_mode_preserves_explicit_desktop_test_setting(page):
+    assert AppConfig.from_dict({}).capture_method == "dxgi"
+    saved = AppConfig.from_dict({"restrict_to_game": False})
+    assert saved.capture_method == "wgc" and not saved.game_only
+    page.apply_config(saved)
+    page.capture_method.setCurrentIndex(page.capture_method.findData("dxgi"))
+    assert page.restrict_game.isHidden() and page.current_config().game_only
+    assert AppConfig.from_dict(page.current_config().to_dict()).capture_method == "dxgi"
+    page.capture_method.setCurrentIndex(page.capture_method.findData("wgc"))
+    assert not page.restrict_game.isHidden() and not page.current_config().game_only
+
+
 def test_small_window_scrolls_with_save_always_visible(page):
     apply_window_theme(page)
     page.resize(330, 300)

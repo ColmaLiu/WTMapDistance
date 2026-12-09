@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from math import floor
 from pathlib import PureWindowsPath
 
+from .dxgi import DesktopFrames
 from .models import AppConfig, Sample
 from .wgc import NoFrameYet, WindowFrames
 
@@ -128,6 +129,11 @@ class GameScreen:
         client_px = (origin.x, origin.y, client.right, client.bottom)
         if client.right <= 0 or client.bottom <= 0:
             raise Unavailable("游戏客户区没有可用画面")
+        if self.config.capture_method == "dxgi" and (
+            origin.x < m.left or origin.y < m.top or origin.x + client.right > m.right
+            or origin.y + client.bottom > m.bottom
+        ):
+            raise Unavailable("无黄框捕获需要游戏画面完整位于同一块显示器内")
         screen = self.screen()
         if screen is None:
             return Target(identity, client_px, (0, 0, 0, 0), (width, height), 1.)
@@ -149,7 +155,10 @@ class GameScreen:
     def _read(self, target):
         if self._active_target != target:
             self.close()
-            self._frames = WindowFrames(target.identity[0])
+            if self.config.capture_method == "dxgi":
+                self._frames = DesktopFrames(target.identity[0], target.client)
+            else:
+                self._frames = WindowFrames(target.identity[0])
             self._active_target = target
         return self._frames.next(timeout=0)
 
@@ -178,7 +187,7 @@ class GameScreen:
             raise NoNewFrame(str(exc)) from exc
         except Exception as exc:
             self.close()
-            raise Unavailable(f"无法取得 Windows 图形捕获帧，请检查游戏显示模式。{exc}") from exc
+            raise Unavailable(f"无法取得游戏画面。{exc}") from exc
         if self.target() != target:
             raise Unavailable("截图期间游戏窗口发生变化")
         client = self._client_image(frame, target)

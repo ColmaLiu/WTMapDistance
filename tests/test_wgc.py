@@ -11,6 +11,7 @@ import pytest
 
 from wtmd.models import AppConfig, MapRoi
 from wtmd.game_capture import GameScreen, NoNewFrame, Target, Unavailable, WindowAPI
+from wtmd import dxgi
 from wtmd.wgc import NoFrameYet, WindowFrames
 
 
@@ -33,6 +34,30 @@ def test_native_timestamps_are_delivered_once_and_expired_frames_are_skipped():
     source._arrived(frame, None)
     with pytest.raises(NoFrameYet):
         source.next(0)
+
+
+def test_dxgi_uses_present_qpc_and_skips_cursor_only_or_stale_frames(monkeypatch):
+    source = dxgi.DesktopFrames.__new__(dxgi.DesktopFrames)
+    source.frequency = 10_000_000
+    source.handle = ctypes.c_void_p(1)
+    source.client = (20, 30, 40, 50)
+    source.buffer = np.empty((50, 40, 4), dtype=np.uint8)
+    monkeypatch.setattr(dxgi, "perf_counter", lambda: 50)
+    monkeypatch.setattr(dxgi, "monotonic", lambda: 42)
+    stamps = iter([(0, 49.96), (1, 0), (0, 49)])
+
+    def read(handle, x, y, w, h, data, out):
+        assert (x, y, w, h) == source.client and data == source.buffer.ctypes.data
+        status, stamp = next(stamps)
+        out._obj.value = round(stamp * source.frequency)
+        return status
+
+    source.dll = SimpleNamespace(wtmd_dxgi_read=read)
+    pixels, observed = source.next()
+    assert pixels is source.buffer and observed == pytest.approx(41.96)
+    for _ in range(2):
+        with pytest.raises(NoFrameYet):
+            source.next()
 
 
 def test_framed_window_crops_relative_to_client_in_physical_pixels(monkeypatch):
@@ -107,11 +132,19 @@ def test_game_client_bounds_and_monitor_dpi(monkeypatch, x0, client_x, client_w,
     else:
         target = game.target()
         assert target.client == (client_x, 0, client_w, 1200) and target.roi_px == (0, 0, 0, 0)
+    if game.config.capture_method == "dxgi":
+        def partly_outside(h, ptr):
+            ptr._obj.x, ptr._obj.y = client_x, -1
+            return True
+        api.origin = partly_outside
+        with pytest.raises(Unavailable, match="同一块显示器"):
+            game.target()
 
 
 @pytest.mark.skipif(os.name != "nt" or os.getenv("WTMD_TEST_WGC") != "1",
                     reason="requires an interactive Windows desktop and D3D11")
-def test_native_wgc_tracks_a_changing_direct3d_window(monkeypatch):
+@pytest.mark.parametrize("capture_method", ["wgc", "dxgi"])
+def test_native_capture_tracks_a_changing_direct3d_window(monkeypatch, capture_method):
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QColor, QGuiApplication
     from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
@@ -119,8 +152,8 @@ def test_native_wgc_tracks_a_changing_direct3d_window(monkeypatch):
     app = QGuiApplication.instance() or QGuiApplication([])
     QQuickWindow.setGraphicsApi(QSGRendererInterface.GraphicsApi.Direct3D11)
     window = QQuickWindow()
-    window.setFlags(Qt.WindowType.Window | Qt.WindowType.WindowDoesNotAcceptFocus)
-    window.setTitle("WTMapDistance WGC check")
+    window.setFlags(Qt.WindowType.Window | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.WindowStaysOnTopHint)
+    window.setTitle(f"WTMapDistance {capture_method} check")
     window.resize(320, 200)
     window.show()
     app.processEvents()
@@ -131,7 +164,7 @@ def test_native_wgc_tracks_a_changing_direct3d_window(monkeypatch):
     dpr = window.devicePixelRatio()
     t = Target((hwnd, os.getpid()), (origin.x, origin.y, rect.right, rect.bottom),
                (0, 0, 0, 0), (rect.right, rect.bottom), dpr)
-    game = GameScreen(AppConfig(), api)
+    game = GameScreen(AppConfig(capture_method=capture_method), api)
     # The fixture passes only this process's freshly created window handle.
     monkeypatch.setattr(game, "target", lambda: t)
     stamps = []

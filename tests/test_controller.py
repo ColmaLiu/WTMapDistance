@@ -185,7 +185,7 @@ def test_preview_while_game_in_background_uses_last_game_frame(controller, monke
     frame = module.LiveFrame(module.Sample(now, now, rgb), "game", (10, 20, 30, 24))
     live = controller.window.current_config()
     controller._preview_frame = frame
-    controller._preview_settings = (live.screen_index, live.map_roi, live.restrict_to_game)
+    controller._preview_settings = live.capture_settings
     monkeypatch.setattr(module, "is_war_thunder_foreground", lambda: False)
     monkeypatch.setattr(controller, "_capture", lambda *_: pytest.fail("desktop captured"))
     monkeypatch.setattr(controller, "_fail", lambda *_: None)

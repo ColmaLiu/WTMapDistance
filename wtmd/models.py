@@ -59,10 +59,21 @@ class AppConfig:
     force_manual_grid: bool = False
     debug_enabled: bool = False
     restrict_to_game: bool = True
+    capture_method: str = "dxgi"
 
     def __post_init__(self) -> None:
         if self.map_roi is None:
             self.map_roi = MapRoi()
+        if self.capture_method not in ("dxgi", "wgc"):
+            self.capture_method = "dxgi"
+
+    @property
+    def game_only(self) -> bool:
+        return self.capture_method == "dxgi" or self.restrict_to_game
+
+    @property
+    def capture_settings(self) -> tuple:
+        return self.screen_index, self.map_roi, self.capture_method, self.restrict_to_game
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -86,6 +97,7 @@ class AppConfig:
             force_manual_grid=bool(values.get("force_manual_grid", False)),
             debug_enabled=bool(values.get("debug_enabled", False)),
             restrict_to_game=bool(values.get("restrict_to_game", True)),
+            capture_method=values.get("capture_method", "dxgi" if values.get("restrict_to_game", True) else "wgc"),
         )
 
 

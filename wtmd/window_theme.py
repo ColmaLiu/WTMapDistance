@@ -101,7 +101,7 @@ QPushButton {
 }
 QPushButton:hover { background: #3b4349; border-color: #7b8892; }
 QPushButton:pressed { background: #252b30; }
-QPushButton:focus, QSpinBox:focus, QDoubleSpinBox:focus, QKeySequenceEdit:focus {
+QPushButton:focus, QSpinBox:focus, QDoubleSpinBox:focus, QKeySequenceEdit:focus, QComboBox:focus {
     border-color: #f4ca65;
 }
 QPushButton#saveSettings { color: #24211b; background: #f4ca65; border-color: #f4ca65; font-weight: 600; }
@@ -109,7 +109,7 @@ QPushButton#saveSettings:hover { background: #f8d789; }
 QPushButton:disabled { color: #939ba0; border-color: #3e474d; background: #292f34; }
 QCheckBox { spacing: 8px; color: #edf1f2; }
 QCheckBox:disabled { color: #939ba0; }
-QSpinBox, QDoubleSpinBox, QKeySequenceEdit {
+QSpinBox, QDoubleSpinBox, QKeySequenceEdit, QComboBox {
     background: #191e22; color: #edf1f2; border: 1px solid #59636b; border-radius: 4px;
     padding: 3px 6px; min-height: 21px;
 }

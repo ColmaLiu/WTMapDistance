@@ -23,7 +23,7 @@ from .detection import (
     detect_marker_candidates,
     yellow_mask,
 )
-from .game_capture import GameScreen, Unavailable, WindowAPI
+from .game_capture import GameScreen, NoNewFrame, Unavailable, WindowAPI
 from .game_map import GameMapSampler
 from .hotkey import HotkeyListener, hotkey_to_qt_sequence, validate_hotkey
 from .live_minimap import LiveFrame, crop, locate_frame, prepare_event
@@ -67,6 +67,7 @@ class ApplicationController(QObject):
         self._generation = 0
         self._window_api: WindowAPI | None = None
         self._game_screen: GameScreen | None = None
+        self._capture_problem = ""
         self._sampler: GameMapSampler | None = None
         self._registrar = MapRegistrar()
         self._locator = MiniMapLocator()
@@ -187,17 +188,22 @@ class ApplicationController(QObject):
         )
 
     def _capture(self, live: AppConfig) -> LiveFrame | None:
-        if live.restrict_to_game or is_war_thunder_foreground():
+        if live.game_only or is_war_thunder_foreground():
             if self._window_api is None:
                 self._window_api = WindowAPI()
             game = self._game_screen
-            if game is None or (game.config.screen_index, game.config.map_roi) != (live.screen_index, live.map_roi):
+            if game is None or game.config.capture_settings != live.capture_settings:
                 self._release_game_capture()
                 game = self._game_screen = GameScreen(live, self._window_api)
             try:
                 target = game.target()
                 frame = LiveFrame(game.grab(target), target, target.roi_px if target.roi_px[2] else None)
-            except Unavailable:
+            except NoNewFrame:
+                self._capture_problem = ""
+                return None
+            except Unavailable as exc:
+                self._capture_problem = str(exc)
+                self._release_game_capture()
                 return None
         else:
             self._release_game_capture()
@@ -215,6 +221,7 @@ class ApplicationController(QObject):
                 if w > 0 and h > 0 and x + w <= width and y + h <= height:
                     configured = (x, y, w, h)
             frame = LiveFrame(sample, ("desktop", live.screen_index, width, height), configured)
+        self._capture_problem = ""
         sample = frame.sample
         if self._sampler:
             sample.telemetry = self._sampler.snapshot((sample.start + sample.end) / 2)
@@ -242,13 +249,13 @@ class ApplicationController(QObject):
         if self._busy or not self._monitoring:
             return
         live = self.window.current_config()
-        if live.restrict_to_game and not is_war_thunder_foreground():
+        if live.game_only and not is_war_thunder_foreground():
             self._release_game_capture()
             self._baseline = self._previous_baseline = self._baseline_region = None
             return
         frame = self._capture(live)
-        if frame is not None and (not live.restrict_to_game or is_war_thunder_foreground()):
-            settings = (live.screen_index, live.map_roi, live.restrict_to_game)
+        if frame is not None and (not live.game_only or is_war_thunder_foreground()):
+            settings = live.capture_settings
             self._previous_baseline = self._baseline if self._baseline_region == settings else None
             self._baseline = self._preview_frame = frame
             self._baseline_region = settings
@@ -264,7 +271,7 @@ class ApplicationController(QObject):
         if not self._monitoring:
             return
         live = self.window.current_config()
-        if live.restrict_to_game and not is_war_thunder_foreground():
+        if live.game_only and not is_war_thunder_foreground():
             return
         self.window.begin_measurement("等待黄标出现")
         if self._baseline and self._baseline.sample.end >= trigger_monotonic:
@@ -275,8 +282,8 @@ class ApplicationController(QObject):
             self._start_debug_session(live, trigger_monotonic) if live.debug_enabled else None
         )
         if (self._baseline is None or not 0 < trigger_monotonic - self._baseline.sample.end <= 0.6
-                or self._baseline_region != (live.screen_index, live.map_roi, live.restrict_to_game)):
-            self._fail("缺少按键前的小地图，请稍后再标记", stage="baseline_capture")
+                or self._baseline_region != live.capture_settings):
+            self._fail(self._capture_problem or "缺少按键前的小地图，请稍后再标记", stage="baseline_capture")
             self._debug_session = None
             return
         self._debug_baseline_age_ms = round((trigger_monotonic - self._baseline.sample.end) * 1000, 2)
@@ -295,11 +302,11 @@ class ApplicationController(QObject):
         live = self._event_config
         if generation != self._generation or live is None:
             return
-        if live.restrict_to_game and not is_war_thunder_foreground():
+        if live.game_only and not is_war_thunder_foreground():
             self._cancel_capture("游戏已切到后台")
             return
         frame = self._capture(live)
-        if live.restrict_to_game and not is_war_thunder_foreground():
+        if live.game_only and not is_war_thunder_foreground():
             self._cancel_capture("截图期间游戏切到后台")
             return
         if (frame is not None and self._trigger_at is not None
@@ -314,11 +321,11 @@ class ApplicationController(QObject):
     def _finish_hotkey_capture(self, generation: int) -> None:
         if generation != self._generation or self._event_config is None:
             return
-        if self._event_config.restrict_to_game and not is_war_thunder_foreground():
+        if self._event_config.game_only and not is_war_thunder_foreground():
             self._cancel_capture("游戏已切到后台")
             return
         if not self._post_frames or self._baseline is None:
-            self._fail("黄标出现后截图失败", stage="post_capture")
+            self._fail(self._capture_problem or "黄标出现后截图失败", stage="post_capture")
             self._reset_event()
             return
         self.window.set_detection_status("正在定位小地图")
@@ -343,7 +350,7 @@ class ApplicationController(QObject):
                 self.window.region_status.setText("定位失败")
                 self._fail(str(exc), stage="minimap_location")
                 return
-            if self._event_config.restrict_to_game and not is_war_thunder_foreground():
+            if self._event_config.game_only and not is_war_thunder_foreground():
                 self._cancel_capture("游戏已切到后台")
                 return
             self.window.region_status.setText(region.source)
@@ -637,14 +644,14 @@ class ApplicationController(QObject):
         self.window.begin_measurement("正在定位小地图")
         live = self.window.current_config()
         frame = None
-        if not live.restrict_to_game or is_war_thunder_foreground():
+        if not live.game_only or is_war_thunder_foreground():
             frame = self._capture(live)
         if frame is None and self._preview_frame is not None:
             frame = self._preview_frame
-            if self._preview_settings != (live.screen_index, live.map_roi, live.restrict_to_game):
+            if self._preview_settings != live.capture_settings:
                 frame = replace(frame, configured_roi=None)
         if frame is None:
-            self._preview_error("请先在开启监听时切到游戏显示小地图，再返回测试或校准", calibration)
+            self._preview_error(self._capture_problem or "请先在开启监听时切到游戏显示小地图，再返回测试或校准", calibration)
             return
         self._busy = True
         future = self._worker.submit(locate_frame, self._locator, frame)
