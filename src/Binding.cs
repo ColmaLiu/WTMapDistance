@@ -6,7 +6,7 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
-namespace WTMapRecorderNative
+namespace WTMapRecorder
 {
     internal sealed class Mark
     {

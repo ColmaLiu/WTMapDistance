@@ -13,7 +13,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
-namespace WTMapRecorderNative
+namespace WTMapRecorder
 {
     internal sealed class RecordedFrame
     {

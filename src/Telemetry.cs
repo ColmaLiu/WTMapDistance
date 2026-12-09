@@ -13,7 +13,7 @@ using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 
-namespace WTMapRecorderNative
+namespace WTMapRecorder
 {
     // All network and map encoding work runs on one worker. The capture thread
     // reads only completed observations whose timestamps precede the frame.

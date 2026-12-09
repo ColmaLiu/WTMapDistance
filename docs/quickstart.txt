@@ -1,12 +1,12 @@
-战争雷霆小队标记采集器 · Windows x64 试验版
+战争雷霆小队标记采集器 · Windows x64
 
-1. 把整个 ZIP 解压到可写目录。WTMapRecorderNative.exe 和 wtmd_dxgi.dll 应放在一起。
+1. 把整个 ZIP 解压到可写目录。WTMapRecorder.exe 和 wtmd_dxgi.dll 应放在一起。
    运行需要 Windows 10/11 x64 和 .NET Framework 4.8 或更高版本。
 2. 游戏采用窗口化或无边框模式，把游戏客户区完整放在一块未旋转的显示器上。
    首次双击 check-capture.cmd，回到游戏移动视角两三秒。打开控制台给出的预检目录，
    核对 game-1.jpg、game-2.jpg 是两张不同的完整游戏画面。
-3. 双击 record.cmd，回到游戏照常点小队标。默认键是 Ctrl+V，也会读取旧测距工具保存的小队键。
-   本版本通过 DXGI 复制前台游戏客户区的可见画面。此方式不会画 WGC 捕获黄框。
+3. 双击 record.cmd，回到游戏照常点小队标。未配置小队键时默认使用 Ctrl+V。
+   通过 DXGI 截取屏幕上可见的游戏客户区。
    盖在游戏上的置顶窗口、聊天和叠加层可能入镜。游戏切到后台时暂停采图。
 4. 结束时回到控制台按 Ctrl+C，等它提示“已完成”。压缩 recordings 下整个批次，
    一起保留 maps、event-*/full 和 trace.json。

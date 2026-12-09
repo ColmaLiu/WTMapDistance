@@ -176,7 +176,7 @@ if __name__ == "__main__":
     parser.add_argument("recorder", type=Path)
     args = parser.parse_args()
     exe = args.recorder.resolve(strict=True)
-    scratch = Path(__file__).resolve().parents[2] / "build" / "native-qa"
+    scratch = Path(__file__).resolve().parents[1] / "build" / "capture-check"
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="foreground-", dir=scratch) as stage:
         run(exe, Path(stage))

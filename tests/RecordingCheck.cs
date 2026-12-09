@@ -1,4 +1,4 @@
-// Build this test entry point together with native/Recording.cs.
+// Build this test entry point together with src/Recording.cs.
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -11,7 +11,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
-using WTMapRecorderNative;
+using WTMapRecorder;
 
 internal static class RecordingCheck
 {
@@ -134,7 +134,7 @@ internal static class RecordingCheck
                     Expect(BitConverter.ToString(sha.ComputeHash(f)).Replace("-", "").ToLowerInvariant()
                            == Path.GetFileNameWithoutExtension(map.Name), "source map hash");
             }
-            using (var recorder = new EventRecorder(output, "native-replay-check"))
+            using (var recorder = new EventRecorder(output, "replay-check"))
             {
                 int total = 0;
                 DateTime? first = null;

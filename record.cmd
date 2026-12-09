@@ -1,10 +1,10 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-set "RECORDER=%~dp0WTMapRecorderNative.exe"
-if not exist "%RECORDER%" set "RECORDER=%~dp0dist\native\WTMapRecorderNative.exe"
+set "RECORDER=%~dp0WTMapRecorder.exe"
+if not exist "%RECORDER%" set "RECORDER=%~dp0dist\WTMapRecorder.exe"
 if not exist "%RECORDER%" (
-    echo Extract the full native recorder ZIP, or build scripts\build_native.ps1 first.
+    echo Extract the full recorder ZIP, or build scripts\build.ps1 first.
     pause
     exit /b 1
 )

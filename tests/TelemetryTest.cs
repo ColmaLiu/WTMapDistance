@@ -1,4 +1,4 @@
-// Compile with native\Telemetry.cs, /r:System.Drawing.dll and /r:System.Web.Extensions.dll.
+// Compile with src\Telemetry.cs, /r:System.Drawing.dll and /r:System.Web.Extensions.dll.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -11,7 +11,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
-using WTMapRecorderNative;
+using WTMapRecorder;
 
 internal sealed class TelemetryTest
 {

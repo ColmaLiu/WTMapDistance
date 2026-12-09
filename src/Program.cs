@@ -6,7 +6,7 @@ using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 
-namespace WTMapRecorderNative
+namespace WTMapRecorder
 {
     internal sealed class Options
     {
@@ -68,7 +68,7 @@ namespace WTMapRecorderNative
 
     internal static class Program
     {
-        internal const string Version = "0.6.0.native1";
+        internal const string Version = "0.6.0";
         private static readonly ManualResetEvent Stop = new ManualResetEvent(false);
         internal static int Main(string[] args)
         {
@@ -76,10 +76,10 @@ namespace WTMapRecorderNative
                 Console.OutputEncoding = new UTF8Encoding(false);
                 Options options = Options.Parse(args);
                 if (options.Help) {
-                    Console.WriteLine("WTMapRecorderNative [--check] [--hotkey Ctrl+V|F8|middle|x1|x2] [--output 目录] [--no-telemetry] [--version]");
+                    Console.WriteLine("WTMapRecorder [--check] [--hotkey Ctrl+V|F8|middle|x1|x2] [--output 目录] [--no-telemetry] [--version]");
                     return 0;
                 }
-                if (options.Version) { Console.WriteLine("WTMapRecorderNative " + Version); return 0; }
+                if (options.Version) { Console.WriteLine("WTMapRecorder " + Version); return 0; }
                 if (Desktop.SetThreadDpiAwarenessContext(new IntPtr(-4)) == IntPtr.Zero)
                     throw new InvalidOperationException("无法启用物理像素坐标");
                 Console.CancelKeyPress += delegate(object sender, ConsoleCancelEventArgs e) { e.Cancel = true; Stop.Set(); };
@@ -87,7 +87,7 @@ namespace WTMapRecorderNative
                     Guid.NewGuid().ToString("N").Substring(0,8);
                 string dir = Path.GetFullPath(Path.Combine(options.Output, batch));
                 Directory.CreateDirectory(dir);
-                Console.WriteLine("WTMapRecorderNative " + Version + "   DXGI 桌面复制\n输出目录  " + dir);
+                Console.WriteLine("WTMapRecorder " + Version + "   DXGI 桌面复制\n输出目录  " + dir);
                 using (var source = new Source()) {
                     return options.Check ? Check(source,dir) : Record(source,dir,options);
                 }
