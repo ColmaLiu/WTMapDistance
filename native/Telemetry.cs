@@ -1,0 +1,325 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+
+namespace WTMapRecorderNative
+{
+    // All network and map encoding work runs on one worker. The capture thread
+    // reads only completed observations whose timestamps precede the frame.
+    internal sealed class Telemetry : IDisposable
+    {
+        private sealed class Unavailable : Exception
+        {
+            internal Unavailable(string code) : base(code) { }
+        }
+
+        private sealed class Observation
+        {
+            internal double Completed, Observed;
+            internal Dictionary<string, object> Payload;
+        }
+
+        private readonly string mapDirectory, endpoint;
+        private readonly object sync = new object();
+        private readonly List<Observation> history = new List<Observation>(32);
+        private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 512 * 1024, RecursionLimit = 32 };
+        private Thread worker;
+        private volatile bool stopping;
+        private HttpWebRequest activeRequest;
+        private string geometryKey, imageHash, imageStatus = "pending";
+        private double retryImageAfter;
+
+        public Telemetry(string runDirectory) : this(runDirectory, 8111) { }
+
+        // Tests can host an isolated fixture on an ephemeral loopback port.
+        internal Telemetry(string runDirectory, int port)
+        {
+            mapDirectory = Path.Combine(runDirectory, "maps");
+            endpoint = "http://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static double Now() { return Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency; }
+
+        private static Dictionary<string, object> Status(string code)
+        {
+            return new Dictionary<string, object> { { "status", code } };
+        }
+
+        public void Start()
+        {
+            lock (sync)
+            {
+                if (stopping) throw new ObjectDisposedException("Telemetry");
+                if (worker != null) throw new InvalidOperationException("Telemetry already started.");
+                worker = new Thread(Run) { IsBackground = true, Name = "WTMapRecorder 8111" };
+                worker.Start();
+            }
+        }
+
+        public void Dispose()
+        {
+            HttpWebRequest request;
+            Thread thread;
+            lock (sync)
+            {
+                stopping = true;
+                request = activeRequest;
+                thread = worker;
+                Monitor.PulseAll(sync);
+            }
+            if (request != null) request.Abort();
+            if (thread != null) thread.Join();
+        }
+
+        public Dictionary<string, object> Snapshot(double monotonicSeconds)
+        {
+            lock (sync)
+            {
+                for (int i = history.Count - 1; i >= 0; --i)
+                {
+                    Observation found = history[i];
+                    if (found.Completed > monotonicSeconds) continue;
+                    double ageMs = Math.Round(1000 * (monotonicSeconds - found.Observed));
+                    var sample = ageMs > 1500 ? Status("stale") : new Dictionary<string, object>(found.Payload);
+                    sample["age_ms"] = ageMs;
+                    return sample;
+                }
+                return Status("pending");
+            }
+        }
+
+        private void Run()
+        {
+            while (!stopping)
+            {
+                Poll();
+                lock (sync) { if (!stopping) Monitor.Wait(sync, 400); }
+            }
+        }
+
+        private void Poll()
+        {
+            double observed;
+            Dictionary<string, object> sample;
+            Dictionary<string, object> info = null;
+            try
+            {
+                info = MapInfo();
+                string key = json.Serialize(info);
+                double begin = Now();
+                double[] player = ReadPlayer(GetJson("/map_obj.json"));
+                double end = Now();
+                if (json.Serialize(MapInfo()) != key) throw new Unavailable("map_changed");
+                if (key != geometryKey) ResetMap(key);
+                observed = (begin + end) / 2;
+                sample = Status(player == null ? "no_player" : "ok");
+                sample["map"] = info;
+                sample["player_xy"] = player;
+                sample["request_ms"] = Math.Round((end - begin) * 1000);
+                sample["map_image_sha256"] = imageHash;
+                sample["map_image_status"] = imageStatus;
+            }
+            catch (Unavailable ex)
+            {
+                ResetMap(null);
+                observed = Now();
+                sample = Status(ex.Message);
+            }
+            lock (sync)
+            {
+                if (stopping) return;
+                if (history.Count == 32) history.RemoveAt(0);
+                history.Add(new Observation { Completed = Now(), Observed = observed, Payload = sample });
+            }
+            if (geometryKey != null && imageHash == null && Now() >= retryImageAfter) UpdateImage(info);
+        }
+
+        private void ResetMap(string key)
+        {
+            geometryKey = key;
+            imageHash = null;
+            imageStatus = "pending";
+            retryImageAfter = 0;
+        }
+
+        private byte[] Get(string path, int limit)
+        {
+            var request = (HttpWebRequest)WebRequest.Create(endpoint + path);
+            request.Proxy = null;
+            request.AllowAutoRedirect = false;
+            request.KeepAlive = false;
+            request.Timeout = request.ReadWriteTimeout = 1000;
+            request.MaximumResponseHeadersLength = 32;
+            double deadline = Now() + 1.5;
+            lock (sync)
+            {
+                if (stopping) throw new Unavailable("stopped");
+                activeRequest = request;
+            }
+            try
+            {
+                using (var response = (HttpWebResponse)request.GetResponse())
+                {
+                    if (response.StatusCode != HttpStatusCode.OK) throw new Unavailable("http_error");
+                    if (response.ContentLength > limit) throw new Unavailable("oversized");
+                    using (Stream input = response.GetResponseStream())
+                    using (var output = new MemoryStream())
+                    {
+                        byte[] block = new byte[32 * 1024];
+                        while (true)
+                        {
+                            if (Now() >= deadline) throw new Unavailable("timeout");
+                            int n = input.Read(block, 0, block.Length);
+                            if (n == 0) break;
+                            if (output.Length + n > limit) throw new Unavailable("oversized");
+                            output.Write(block, 0, n);
+                        }
+                        if (response.ContentLength >= 0 && output.Length != response.ContentLength)
+                            throw new Unavailable("incomplete");
+                        return output.ToArray();
+                    }
+                }
+            }
+            catch (WebException ex)
+            {
+                if (ex.Response != null) ex.Response.Dispose();
+                throw new Unavailable(ex.Status == WebExceptionStatus.ProtocolError ? "http_error" :
+                                      ex.Status == WebExceptionStatus.Timeout ? "timeout" : "connection_error");
+            }
+            catch (IOException) { throw new Unavailable("connection_error"); }
+            catch (ObjectDisposedException) { throw new Unavailable("connection_error"); }
+            finally { lock (sync) { activeRequest = null; } }
+        }
+
+        private object GetJson(string path)
+        {
+            byte[] data = Get(path, 512 * 1024);
+            try { return json.DeserializeObject(new UTF8Encoding(false, true).GetString(data)); }
+            catch (ArgumentException) { throw new Unavailable("bad_json"); }
+            catch (InvalidOperationException) { throw new Unavailable("bad_json"); }
+            catch (FormatException) { throw new Unavailable("bad_json"); }
+            catch (OverflowException) { throw new Unavailable("bad_json"); }
+        }
+
+        private static bool Number(object value, out double n)
+        {
+            n = 0;
+            if (!(value is int || value is long || value is decimal || value is double)) return false;
+            n = Convert.ToDouble(value, CultureInfo.InvariantCulture);
+            return Math.Abs(n) <= 1e12;
+        }
+
+        private static object Field(Dictionary<string, object> row, string key)
+        {
+            object value;
+            return row.TryGetValue(key, out value) ? value : null;
+        }
+
+        private Dictionary<string, object> MapInfo()
+        {
+            var raw = GetJson("/map_info.json") as Dictionary<string, object>;
+            if (raw == null || !object.Equals(Field(raw, "valid"), true)) throw new Unavailable("no_active_map");
+            var result = new Dictionary<string, object>();
+            foreach (string key in new[] { "map_min", "map_max", "grid_steps", "grid_size", "grid_zero" })
+            {
+                var pair = Field(raw, key) as object[];
+                double x, y;
+                if (pair == null || pair.Length != 2 || !Number(pair[0], out x) || !Number(pair[1], out y)) continue;
+                if ((key == "grid_steps" || key == "grid_size") && (x <= 0 || y <= 0)) continue;
+                result[key] = new double[] { x, y };
+            }
+            var lo = Field(result, "map_min") as double[];
+            var hi = Field(result, "map_max") as double[];
+            if (lo == null || hi == null || lo[0] >= hi[0] || lo[1] >= hi[1]) throw new Unavailable("invalid_geometry");
+            foreach (string key in new[] { "hud_type", "map_generation" })
+            {
+                object value = Field(raw, key);
+                if (value is int && (int)value >= 0) result[key] = value;
+            }
+            return result;
+        }
+
+        private static double[] ReadPlayer(object data)
+        {
+            var list = data as object[];
+            if (list == null) throw new Unavailable("bad_objects");
+            Dictionary<string, object> player = null;
+            foreach (object entry in list)
+            {
+                var item = entry as Dictionary<string, object>;
+                if (item == null || !string.Equals(Field(item, "icon") as string, "Player", StringComparison.OrdinalIgnoreCase)) continue;
+                if (player != null) return null;
+                player = item;
+            }
+            double x, y;
+            return player != null && Number(Field(player, "x"), out x) && Number(Field(player, "y"), out y)
+                && x >= 0 && x <= 1 && y >= 0 && y <= 1 ? new double[] { x, y } : null;
+        }
+
+        private void UpdateImage(Dictionary<string, object> info)
+        {
+            try
+            {
+                object generation = Field(info, "map_generation");
+                string path = generation == null ? "/map.img" : "/map.img?gen=" + generation;
+                byte[] data = Get(path, 4 * 1024 * 1024);
+                if (json.Serialize(MapInfo()) != geometryKey) throw new Unavailable("map_changed");
+                byte[] png = EncodeMap(data);
+                string hash;
+                using (var sha = SHA256.Create())
+                    hash = BitConverter.ToString(sha.ComputeHash(png)).Replace("-", "").ToLowerInvariant();
+                Directory.CreateDirectory(mapDirectory);
+                string target = Path.Combine(mapDirectory, hash + ".png");
+                if (!File.Exists(target))
+                {
+                    if (Directory.EnumerateFiles(mapDirectory, "*.png").Take(24).Count() >= 24)
+                        throw new Unavailable("cache_limit");
+                    string tmp = Path.Combine(mapDirectory, Guid.NewGuid().ToString("N") + ".tmp");
+                    try { File.WriteAllBytes(tmp, png); File.Move(tmp, target); }
+                    finally { if (File.Exists(tmp)) File.Delete(tmp); }
+                }
+                imageHash = hash;
+                imageStatus = "ok";
+            }
+            catch (Unavailable ex) { imageStatus = ex.Message; }
+            catch (IOException) { imageStatus = "cache_error"; }
+            catch (UnauthorizedAccessException) { imageStatus = "cache_error"; }
+            retryImageAfter = Now() + 30;
+        }
+
+        private static byte[] EncodeMap(byte[] data)
+        {
+            try
+            {
+                using (var input = new MemoryStream(data))
+                using (Image image = Image.FromStream(input, false, false))
+                {
+                    if ((image.RawFormat.Guid != ImageFormat.Png.Guid && image.RawFormat.Guid != ImageFormat.Jpeg.Guid)
+                        || image.Width < 64 || image.Height < 64 || image.Width > 2048 || image.Height > 2048)
+                        throw new Unavailable("unsupported_image");
+                    using (var pixels = new Bitmap(image.Width, image.Height, PixelFormat.Format24bppRgb))
+                    using (var encoded = new MemoryStream())
+                    {
+                        using (var canvas = Graphics.FromImage(pixels)) canvas.DrawImageUnscaled(image, 0, 0);
+                        pixels.Save(encoded, ImageFormat.Png);
+                        return encoded.ToArray();
+                    }
+                }
+            }
+            catch (ArgumentException) { throw new Unavailable("invalid_image"); }
+            catch (ExternalException) { throw new Unavailable("invalid_image"); }
+            catch (OutOfMemoryException) { throw new Unavailable("invalid_image"); }
+        }
+    }
+}

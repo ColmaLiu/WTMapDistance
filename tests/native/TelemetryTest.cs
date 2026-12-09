@@ -1,0 +1,143 @@
+// Compile with native\Telemetry.cs, /r:System.Drawing.dll and /r:System.Web.Extensions.dll.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using WTMapRecorderNative;
+
+internal sealed class TelemetryTest
+{
+    private sealed class Fixture : IDisposable
+    {
+        private readonly TcpListener server = new TcpListener(IPAddress.Loopback, 0);
+        private readonly byte[] jpeg;
+        private readonly Thread thread;
+        private int generationReads;
+        private volatile bool stop;
+        internal volatile int Mode, Images;
+        internal int Port { get { return ((IPEndPoint)server.LocalEndpoint).Port; } }
+
+        internal Fixture()
+        {
+            using (var image = new Bitmap(128, 80))
+            using (var stream = new MemoryStream())
+            {
+                using (Graphics g = Graphics.FromImage(image)) g.Clear(Color.SteelBlue);
+                image.Save(stream, ImageFormat.Jpeg);
+                jpeg = stream.ToArray();
+            }
+            server.Start();
+            thread = new Thread(Serve) { IsBackground = true };
+            thread.Start();
+        }
+
+        private void Serve()
+        {
+            while (!stop)
+            {
+                try
+                {
+                    using (var client = server.AcceptTcpClient())
+                    using (var stream = client.GetStream())
+                    using (var reader = new StreamReader(stream))
+                    {
+                        string first = reader.ReadLine();
+                        if (first == null) continue;
+                        string path = first.Split(' ')[1];
+                        while (!string.IsNullOrEmpty(reader.ReadLine())) { }
+                        byte[] body;
+                        if (path == "/map_info.json")
+                        {
+                            int gen = Mode == 3 ? 5 + (++generationReads % 2) : Mode == 4 ? 9 : 1;
+                            string info = "{\"valid\":true,\"map_generation\":" + gen
+                                + ",\"map_min\":[-1200,-1400],\"map_max\":[1200,1400],\"grid_steps\":[100,125]}";
+                            body = Encoding.UTF8.GetBytes(Mode == 2 ? "{\"valid\":false}" : info);
+                        }
+                        else if (path == "/map_obj.json")
+                        {
+                            string self = "{\"icon\":\"PLAYER\",\"x\":0.25,\"y\":0.5,\"name\":\"do-not-record\"}";
+                            string objects = Mode == 1 ? "[" + self + "," + self + "]" : "[" + self + "]";
+                            body = Encoding.UTF8.GetBytes(Mode == 5 ? "{" : objects);
+                        }
+                        else if (path == "/map.img?gen=1" || path == "/map.img?gen=9")
+                        {
+                            ++Images;
+                            body = Mode == 4 ? new byte[] { 1, 2, 3 } : jpeg;
+                        }
+                        else throw new Exception("unexpected request: " + path);
+                        byte[] header = Encoding.ASCII.GetBytes("HTTP/1.0 200 OK\r\nContent-Length: " + body.Length
+                                                                + "\r\nConnection: close\r\n\r\n");
+                        stream.Write(header, 0, header.Length);
+                        stream.Write(body, 0, body.Length);
+                    }
+                }
+                catch (SocketException) { if (!stop) throw; }
+                catch (IOException) { if (stop) return; }
+            }
+        }
+        public void Dispose() { stop = true; server.Stop(); thread.Join(); }
+    }
+
+    private static double Now() { return Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency; }
+    private static Dictionary<string, object> Wait(Telemetry source, string status, string imageStatus)
+    {
+        var timeout = Stopwatch.StartNew();
+        Dictionary<string, object> sample;
+        do
+        {
+            sample = source.Snapshot(Now());
+            if ((string)sample["status"] == status && (imageStatus == null ||
+                sample.ContainsKey("map_image_status") && (string)sample["map_image_status"] == imageStatus)) return sample;
+            Thread.Sleep(20);
+        } while (timeout.ElapsedMilliseconds < 6000);
+        throw new Exception("Expected " + status + "/" + imageStatus + ", got " + new JavaScriptSerializer().Serialize(sample));
+    }
+
+    private static void Check(bool result) { if (!result) throw new Exception("Telemetry assertion failed"); }
+    public static void Main()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "wtmd-telemetry-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using (var fixture = new Fixture())
+            using (var source = new Telemetry(dir, fixture.Port))
+            {
+                double before = Now();
+                source.Start();
+                var sample = Wait(source, "ok", "ok");
+                var info = (Dictionary<string, object>)sample["map"];
+                Check((int)info["map_generation"] == 1 && ((double[])info["grid_steps"])[1] == 125);
+                Check(((double[])sample["player_xy"])[0] == .25);
+                Check(!new JavaScriptSerializer().Serialize(sample).Contains("do-not-record"));
+                Check((string)source.Snapshot(before)["status"] == "pending");
+                Check((string)source.Snapshot(Now() + 3)["status"] == "stale");
+                string hash = (string)sample["map_image_sha256"];
+                string png = Path.Combine(dir, "maps", hash + ".png");
+                using (var sha = SHA256.Create())
+                    Check(BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(png))).Replace("-", "").ToLowerInvariant() == hash);
+                using (Image image = Image.FromFile(png))
+                    Check(image.Width == 128 && image.Height == 80 && image.RawFormat.Guid == ImageFormat.Png.Guid);
+                fixture.Mode = 1;
+                Check(Wait(source, "no_player", "ok")["player_xy"] == null && fixture.Images == 1);
+                fixture.Mode = 2;
+                Wait(source, "no_active_map", null);
+                fixture.Mode = 3;
+                Wait(source, "map_changed", null);
+                fixture.Mode = 4;
+                Check(Wait(source, "ok", "invalid_image")["map_image_sha256"] == null);
+                fixture.Mode = 5;
+                Wait(source, "bad_json", null);
+            }
+            Console.WriteLine("8111 telemetry, stale/future rejection, map changes, invalid data, JPEG-to-PNG and SHA-256 passed.");
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+    }
+}

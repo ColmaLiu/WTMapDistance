@@ -3,6 +3,37 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build x64 recorder and DXGI bridge
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual C++ x64 tools are missing' }
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          .\scripts\build_native.ps1
+      - name: Check entry point, recording format and 8111
+        shell: pwsh
+        run: |
+          .\dist\native\WTMapRecorderNative.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'Recorder startup failed' }
+          $dll = [System.Runtime.InteropServices.NativeLibrary]::Load((Resolve-Path 'dist/native/wtmd_dxgi.dll').Path)
+          try {
+            foreach ($name in 'wtmd_dxgi_open', 'wtmd_dxgi_read', 'wtmd_dxgi_close') {
+              $null = [System.Runtime.InteropServices.NativeLibrary]::GetExport($dll, $name)
+            }
+          } finally { [System.Runtime.InteropServices.NativeLibrary]::Free($dll) }
+          .\scripts\test_native.ps1
+      - name: Package standalone recorder
+        run: .\scripts\package_native.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WTMapRecorderNative-Windows-x64
+          path: dist/WTMapRecorderNative-Windows-x64.zip
+          if-no-files-found: error
   windows:
     runs-on: windows-latest
     steps:
