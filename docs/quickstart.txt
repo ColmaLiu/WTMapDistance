@@ -15,4 +15,3 @@
     .\record.cmd --hotkey middle
     .\record.cmd --hotkey F8 --output "D:\WT-recordings"
     .\record.cmd --no-telemetry
-record-with-map.cmd 和 record.cmd 默认都启用 8111。

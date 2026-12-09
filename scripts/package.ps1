@@ -12,7 +12,6 @@ $sources = [ordered]@{
     'WTMapRecorder.exe' = Join-Path $BinaryDirectory 'WTMapRecorder.exe'
     'wtmd_dxgi.dll' = Join-Path $BinaryDirectory 'wtmd_dxgi.dll'
     'record.cmd' = Join-Path $project 'record.cmd'
-    'record-with-map.cmd' = Join-Path $project 'record-with-map.cmd'
     'check-capture.cmd' = Join-Path $project 'check-capture.cmd'
     'LICENSE' = Join-Path $project 'LICENSE'
     'README-zh-CN.txt' = Join-Path $project 'docs\quickstart.txt'
