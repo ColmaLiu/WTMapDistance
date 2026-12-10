@@ -84,6 +84,26 @@ def _axis_limits(observed, expected, inner_start, inner_end):
     return start, end
 
 
+def _viewport_limits(observed, expected, inner_x, inner_y):
+    def supported_axis(image, reference, strip, landmarks):
+        span = _axis_limits(image, reference, *strip)
+        if span and span[0] <= landmarks[0] < landmarks[1] <= span[1]:
+            return span
+        return None
+
+    xs = supported_axis(observed, expected, inner_y, inner_x)
+    ys = supported_axis(observed.T, expected.T, inner_x, inner_y)
+    # The landmark strip can miss terrain along one edge of a translucent HUD.
+    # Use the wider verified span to remeasure the other axis from the pixels.
+    width = xs[1] - xs[0] if xs else 0
+    height = ys[1] - ys[0] if ys else 0
+    if height > width:
+        xs = supported_axis(observed, expected, ys, inner_x) or xs
+    elif width > height:
+        ys = supported_axis(observed.T, expected.T, xs, inner_y) or ys
+    return xs, ys
+
+
 class MiniMapLocator:
     """Full-window terrain search with current-frame checks of the visible edges."""
 
@@ -163,10 +183,8 @@ class MiniMapLocator:
         low, high = np.rint(np.quantile(points, [.12, .88], axis=0)).astype(int)
         xl, xh = int(max(0, low[0])), int(min(rw, high[0]+1))
         yl, yh = int(max(0, low[1])), int(min(rh, high[1]+1))
-        xs = _axis_limits(observed, expected, yl, yh)
-        ys = _axis_limits(observed.T, expected.T, xl, xh)
-        if (xs is None or ys is None or not (xs[0] <= xl < xh <= xs[1])
-                or not (ys[0] <= yl < yh <= ys[1])):
+        xs, ys = _viewport_limits(observed, expected, (xl, xh), (yl, yh))
+        if xs is None or ys is None:
             return None
         left = x + round(xs[0]/scale[0])
         top = y + round(ys[0]/scale[1])

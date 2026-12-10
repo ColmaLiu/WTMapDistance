@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 
 from wtmd.map_registration import MapRegistration
-from wtmd.minimap_locator import MiniMapLocator, _axis_limits, same_minimap_rect, same_minimap_view
+from wtmd.minimap_locator import MiniMapLocator, _axis_limits, _viewport_limits, same_minimap_rect, same_minimap_view
 
 
 def terrain(seed):
@@ -78,6 +78,19 @@ def test_translucent_hud_edge_survives_partial_occlusion():
     observed[:, 38:315] = terrain_strip[:, 38:315] * .45 + 90
     observed[128:, 284:315] = battlefield[128:, 284:315]
     assert _axis_limits(observed, terrain_strip, 0, 240) == (38, 315)
+
+
+def test_viewport_uses_visible_terrain_beyond_an_occluded_landmark_strip():
+    rng = np.random.default_rng(19)
+    terrain = rng.integers(50, 180, (300, 360), dtype=np.uint8)
+    scene = rng.integers(30, 210, terrain.shape, dtype=np.uint8)
+    hud = scene.copy()
+    hud[40:250, 45:285] = terrain[40:250, 45:285]
+    hud[105:165, 45:125] = scene[105:165, 45:125]
+    inner_x, inner_y = (90, 235), (110, 160)
+    # The left edge is hidden in the central strip, but visible above and below.
+    assert _viewport_limits(hud, terrain, inner_x, inner_y) == ((45, 285), (40, 250))
+    assert _viewport_limits(hud.T, terrain.T, inner_y, inner_x) == ((40, 250), (45, 285))
 
 
 def test_view_comparison_accepts_only_small_screen_displacements():

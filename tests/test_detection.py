@@ -55,6 +55,29 @@ def test_compressed_muted_marker_requires_inner_exclamation(size, radius):
     assert (marker.x, marker.y) == pytest.approx((90, 110), abs=0.75)
 
 
+def test_find_broken_exclamation_ring_next_to_player_arrow():
+    size, x, y, radius = 480, 163, 205, 13
+    yellow = (255, 220, 0)
+    before = np.full((size, size, 3), 55, dtype=np.uint8)
+    arrow = np.array([[x + 4, y + 5], [x + 4, y + 18], [x - 6, y + 13]], np.int32)
+    cv2.polylines(before, [arrow], True, yellow, 1)
+    after = before.copy()
+    # The player arrow's dark outline cuts through the lower arc. The
+    # remaining arc centroid would land above the actual marker position.
+    cv2.ellipse(after, (x, y), (radius, radius), 0, 126, 412, yellow, 2)
+    cv2.polylines(after, [arrow], True, (10, 10, 10), 5)
+    cv2.polylines(after, [arrow], True, yellow, 1)
+    empty_arc = after.copy()
+    cv2.line(after, (x, y - 5), (x, y + 1), yellow, 2)
+    cv2.circle(after, (x, y + 4), 1, yellow, -1)
+    old = detect_marker_candidates(before)
+    assert select_new_marker(old, detect_marker_candidates(empty_arc)) is None
+    marker = select_new_marker(old, detect_marker_candidates(after))
+    assert marker is not None
+    assert (marker.x, marker.y) == pytest.approx((x, y), abs=.8)
+    assert select_new_marker([marker], detect_marker_candidates(after)) is None
+
+
 def test_grid_requires_repeated_lines_on_both_axes():
     image = np.full((300, 300, 3), 128, dtype=np.uint8)
     image[20::45] = 78

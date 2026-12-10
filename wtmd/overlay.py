@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, QTimer, Qt, Signal
-from PySide6.QtGui import QCloseEvent, QFont, QKeyEvent, QMouseEvent, QWheelEvent
+from PySide6.QtGui import QCloseEvent, QFont, QKeyEvent, QMouseEvent, QPaintEvent, QWheelEvent
 from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 
 from .platform_win import set_window_click_through
@@ -55,7 +55,19 @@ class DistanceOverlay(QWidget):
         self._fade = QPropertyAnimation(self, b"windowOpacity", self)
         self._fade.setDuration(240)
         self._fade.setEasingCurve(QEasingCurve.Type.InOutSine)
-        self._fade.finished.connect(self.hide)
+        self._fade.finished.connect(self.dismiss)
+        self._awaiting_paint = False
+        self._reveal_timer = QTimer(self)
+        self._reveal_timer.setSingleShot(True)
+        self._reveal_timer.timeout.connect(self._reveal)
+
+    def dismiss(self) -> None:
+        self._hide_timer.stop()
+        self._fade.stop()
+        self._reveal_timer.stop()
+        self._awaiting_paint = False
+        self.hide()
+        self.label.clear()
 
     def show_message(
         self,
@@ -66,20 +78,36 @@ class DistanceOverlay(QWidget):
         duration_ms: int = 2500,
         scale: float = 1.0,
     ) -> None:
+        self.dismiss()
         screen = _screen_for_index(screen_index)
         if screen is None:
             return
+        # A layered Windows window can still have its previous backing image
+        # when it is shown again. Keep it transparent until this label is painted.
+        self.setWindowOpacity(0.0)
         self.setScreen(screen)
         self.label.setText(text)
         _style_label(self.label, max(0.6, min(3.0, scale)))
         self.adjustSize()
         self.move(_screen_point(screen.geometry(), x_ratio, y_ratio) - self.rect().center())
-        self._fade.stop()
-        self.setWindowOpacity(1.0)
+        self._hide_timer.setInterval(max(300, duration_ms - self._fade.duration()))
+        self._awaiting_paint = True
         self.show()
         self.raise_()
         set_window_click_through(int(self.winId()), True)
-        self._hide_timer.start(max(300, duration_ms - 240))
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        super().paintEvent(event)
+        if self._awaiting_paint:
+            self._awaiting_paint = False
+            # Let Qt finish painting children and flush the new backing image.
+            self._reveal_timer.start(0)
+
+    def _reveal(self) -> None:
+        if self.isVisible():
+            self.setWindowOpacity(1.0)
+            self._hide_timer.start()
 
     def _fade_out(self) -> None:
         self._fade.setStartValue(self.windowOpacity())

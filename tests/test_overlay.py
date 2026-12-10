@@ -5,7 +5,7 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QAbstractAnimation, QEvent, QObject, QPoint, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -128,3 +128,67 @@ def test_drag_resize_save_can_retry_after_disk_failure(controller, monkeypatch):
     assert controller.overlay.isVisible() and controller.overlay.label.text()
     assert controller.overlay.windowFlags() & Qt.WindowType.WindowTransparentForInput
     assert controller.overlay.geometry().center() == editor.geometry().center()
+
+
+def test_replacement_is_revealed_after_new_text_paints_and_restarts_its_own_lifetime(controller):
+    overlay = controller.overlay
+    paints = []
+
+    class PaintObserver(QObject):
+        def eventFilter(self, obj, event):
+            if event.type() == QEvent.Type.Paint:
+                paints.append((obj.text(), overlay.windowOpacity()))
+            return False
+
+    observer = PaintObserver()
+    overlay.label.installEventFilter(observer)
+    overlay.show_message("700 m", duration_ms=1000)
+    QTest.qWait(50)
+    assert paints[0] == ("700 m", 0.0)
+    assert overlay.windowOpacity() == 1.0 and overlay._hide_timer.isActive()
+    overlay._fade_out()
+    overlay._fade.setCurrentTime(120)
+    assert 0 < overlay.windowOpacity() < 1
+
+    paints.clear()
+    overlay.show_message("294 m", duration_ms=2000)
+    assert overlay.windowOpacity() == 0 and not overlay._hide_timer.isActive()
+    assert overlay._fade.state() == QAbstractAnimation.State.Stopped
+    QTest.qWait(50)
+    assert paints[0] == ("294 m", 0.0)
+    assert all(text == "294 m" for text, _ in paints)
+    assert overlay.windowOpacity() == 1.0 and overlay._hide_timer.isActive()
+    assert overlay._hide_timer.interval() == 2000 - overlay._fade.duration()
+
+    overlay._fade_out()
+    overlay._fade.setCurrentTime(overlay._fade.duration())
+    assert overlay.isHidden() and not overlay.label.text()
+    overlay.show_message("402 m")
+    overlay.dismiss()
+    QTest.qWait(30)
+    assert overlay.isHidden() and not overlay._hide_timer.isActive() and not overlay.label.text()
+
+
+@pytest.mark.parametrize("preview", [False, True], ids=["hotkey", "map-test"])
+def test_accepted_measurement_clears_previous_overlay_before_work(controller, monkeypatch, preview):
+    overlay = controller.overlay
+    overlay.show_message("700 m")
+    QTest.qWait(40)
+    assert overlay.isVisible() and overlay._hide_timer.isActive()
+    monkeypatch.setattr(module, "is_war_thunder_foreground", lambda: True)
+    failures = []
+
+    def no_input(message, **kwargs):
+        # The previous distance must already be gone even if the new request
+        # immediately fails to obtain a baseline or preview frame.
+        assert overlay.isHidden() and not overlay._hide_timer.isActive()
+        assert not overlay.label.text()
+        failures.append(message)
+
+    monkeypatch.setattr(controller, "_fail", no_input)
+    if preview:
+        monkeypatch.setattr(controller, "_capture", lambda *_: None)
+        controller.test_current_map()
+    else:
+        controller._on_hotkey()
+    assert len(failures) == 1

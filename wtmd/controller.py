@@ -289,6 +289,7 @@ class ApplicationController(QObject):
         live = self.window.current_config()
         if live.game_only and not is_war_thunder_foreground():
             return
+        self.overlay.dismiss()
         self.window.begin_measurement("等待黄标出现")
         if self._baseline and self._baseline.sample.end >= trigger_monotonic:
             # The native hotkey callback may have queued its Qt signal while a
@@ -708,6 +709,7 @@ class ApplicationController(QObject):
         if self._busy:
             self._log("正在处理地图，请稍后再试")
             return
+        self.overlay.dismiss()
         self.window.begin_measurement("正在定位小地图")
         live = self.window.current_config()
         self._debug_session = self._start_debug_session(live, monotonic(), "map-test") if live.debug_enabled else None
@@ -765,7 +767,7 @@ class ApplicationController(QObject):
         if self.overlay_editor.editing:
             self.overlay_editor.close()
             return
-        self.overlay.hide()
+        self.overlay.dismiss()
         live = self.window.current_config()
         self.overlay_editor.begin_edit(
             "标记距离 480 m",

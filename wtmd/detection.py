@@ -50,6 +50,32 @@ def yellow_mask(rgb: np.ndarray) -> np.ndarray:
     return cv2.erode(dilated, kernel, anchor=(0, 0))
 
 
+def _occluded_marker_ring(mask, contour, width, height, area):
+    """Recover the center of a broken ring when the exclamation is still visible."""
+    if area > 0.45 * width * height or not 0.8 <= width / height <= 1.25:
+        return None
+    (cx, cy), radius = cv2.minEnclosingCircle(contour)
+    hull = cv2.convexHull(contour)
+    if cv2.contourArea(hull) < 0.80 * np.pi * radius**2:
+        return None
+    # An overlapping player arrow can hide the bottom arc. Its outline no
+    # longer encloses any area, and the contour centroid moves up the HUD.
+    # Verify the stroke, dot and empty flanks inside the estimated circle
+    # before allowing its hull to represent the marker.
+    if min(cx - radius, cy - radius) < 0 or cx + radius >= mask.shape[1] or cy + radius >= mask.shape[0]:
+        return None
+
+    def coverage(left, top, right, bottom):
+        patch = mask[round(cy + top * radius):round(cy + bottom * radius) + 1,
+                     round(cx + left * radius):round(cx + right * radius) + 1]
+        return float(np.count_nonzero(patch)) / patch.size
+
+    if (coverage(-.10, -.38, .10, .08) < .60 or coverage(-.14, .22, .14, .46) < .15
+            or coverage(-.62, -.38, -.32, .12) > .20 or coverage(.32, -.38, .62, .12) > .20):
+        return None
+    return hull, (cx, cy)
+
+
 def detect_marker_candidates(rgb: np.ndarray) -> list[MarkerCandidate]:
     mask = yellow_mask(rgb)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -57,7 +83,7 @@ def detect_marker_candidates(rgb: np.ndarray) -> list[MarkerCandidate]:
     candidates: list[MarkerCandidate] = []
     for contour in contours:
         area = float(cv2.contourArea(contour))
-        x, y, width, height = cv2.boundingRect(contour)
+        _, _, width, height = cv2.boundingRect(contour)
         if not (8 * scale <= width <= 48 * scale and 8 * scale <= height <= 48 * scale):
             continue
         if area < 18 * scale * scale:
@@ -65,18 +91,20 @@ def detect_marker_candidates(rgb: np.ndarray) -> list[MarkerCandidate]:
         aspect = width / max(height, 1)
         if not 0.45 <= aspect <= 1.65:
             continue
+        ring = _occluded_marker_ring(mask, contour, width, height, area)
+        if ring is not None:
+            contour, (center_x, center_y) = ring
+            area = float(cv2.contourArea(contour))
+        else:
+            moments = cv2.moments(contour)
+            center_x = moments["m10"] / moments["m00"]
+            center_y = moments["m01"] / moments["m00"]
         perimeter = cv2.arcLength(contour, True)
         circularity = 4.0 * np.pi * area / max(perimeter * perimeter, 1.0)
         fill = area / max(width * height, 1)
         size_score = max(0.0, 1.0 - abs(max(width, height) / scale - 28.0) / 28.0)
         aspect_score = max(0.0, 1.0 - abs(1.0 - aspect))
         score = 1.8 * size_score + aspect_score + min(circularity, 1.0) + 0.3 * fill
-        moments = cv2.moments(contour)
-        if moments["m00"]:
-            center_x = moments["m10"] / moments["m00"]
-            center_y = moments["m01"] / moments["m00"]
-        else:
-            center_x, center_y = x + width / 2.0, y + height / 2.0
         candidates.append(MarkerCandidate(center_x, center_y, width, height, area, score))
     return sorted(candidates, key=lambda item: item.score, reverse=True)
 
