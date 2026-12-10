@@ -6,7 +6,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QScrollArea
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QScrollArea
 
 from wtmd.models import AppConfig
 from wtmd.settings_page import SettingsPage
@@ -96,3 +96,16 @@ def test_small_window_scrolls_with_save_always_visible(page):
     assert scroll.verticalScrollBar().value() > 0
     assert page.save_button.mapTo(page, QPoint()) == position
     assert page.rect().contains(page.save_button.mapTo(page, page.save_button.rect().bottomRight()))
+
+
+@pytest.mark.parametrize("width", [330, 896])
+def test_debug_directory_button_has_its_own_row(page, width):
+    apply_window_theme(page)
+    page.resize(width, 540)
+    page.show()
+    QApplication.processEvents()
+    checkbox = page.debug_enabled
+    button = next(b for b in page.findChildren(QPushButton) if b.text() == "打开记录目录")
+    assert button.x() == checkbox.x()
+    assert button.y() - (checkbox.y() + checkbox.height()) >= 8
+    assert checkbox.width() >= checkbox.sizeHint().width()
