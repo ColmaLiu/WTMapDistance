@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from wtmd.game_map_check import candidate_scale, compare_path, summarize
-from wtmd.models import AppConfig
+from wtmd.replay import analyze_event
 from recording_v1 import write_v1_event
 
 
@@ -26,7 +26,7 @@ def test_offline_scale_comparison_uses_labeled_frame(tmp_path):
     cv2.fillPoly(bg, [np.array([(50, 80), (62, 85), (50, 91)])], (255, 220, 0))
     post = bg.copy()
     cv2.circle(post, (240, 210), 10, (255, 220, 0), -1)
-    cfg = AppConfig(manual_scale_m=200, manual_grid_px=50, force_manual_scale=True, force_manual_grid=True)
+    cfg = {"manual_scale_m": 200, "manual_grid_px": 50, "force_manual_scale": True, "force_manual_grid": True}
     data = {"status": "ok", "age_ms": 110, "player_xy": [0.15, 0.25],
             "map": {"grid_steps": [100, 100], "map_min": [0, 0], "map_max": [720, 720]},
             "map_image_sha256": digest, "map_image_status": "ok"}
@@ -43,6 +43,9 @@ def test_offline_scale_comparison_uses_labeled_frame(tmp_path):
     assert airborne["summary"]["candidate_estimates"] == 0
     result = compare_path(tmp_path, vehicle_views={folder.name: "ground"})
     row = result["events"][0]
+    normal = analyze_event(folder, mode="all", vehicle_view="ground")["measurement"]
+    assert normal["scale"]["meters_per_pixel_xy"] == pytest.approx((2, 2), rel=.01)
+    assert normal["distance_m"] == pytest.approx(row["visual_m"] / 2, rel=.01)
     assert row["reason"] == "ok" and row["frame"] == "after-02"
     assert row["player_status"] == "ground_annotated"
     assert row["candidate_m_per_px"] == pytest.approx(2, rel=.04)

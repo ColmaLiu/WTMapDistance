@@ -22,7 +22,7 @@ def same_minimap_view(first_rect, first_fit, second_rect, second_fit):
     if not same_minimap_rect(first_rect, second_rect):
         return False
     if first_fit is None or second_fit is None:
-        return first_fit is second_fit
+        return False
     x, y, w, h = first_rect
     for point in ((x, y), (x+w-1, y+h-1)):
         normalized = tuple((v-origin)/size for v, origin, size in

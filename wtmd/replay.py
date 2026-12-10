@@ -25,7 +25,6 @@ from .game_map import load_recorded_map
 from .map_registration import MapRegistrar
 from .measurement import LIVE_POST_DELAYS_MS, best_marker_frame, measure_marker, select_marker_frame
 from .minimap_locator import MiniMapLocator
-from .models import AppConfig
 from .replay_io import event_file, read_json_object, read_rgb_frame
 
 
@@ -111,9 +110,8 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None,
     if status not in ("complete", "partial"):
         raise ValueError(f"未知的采集状态 {status!r}")
     context, files = trace.get("context"), trace.get("files")
-    if not isinstance(context, dict) or (not full_frames and not isinstance(context.get("config"), dict)):
-        raise ValueError("缺少采集时的 context.config")
-    config = AppConfig() if full_frames else AppConfig.from_dict(context["config"])
+    if not isinstance(context, dict):
+        raise ValueError("缺少采集时的 context")
     if not isinstance(files, dict):
         raise ValueError("缺少 files 对象")
     offsets = {}
@@ -241,7 +239,7 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None,
         entry = post[key]
         snap = entry.get("telemetry")
         image = source.read(key, entry) if source else read_rgb_frame(folder, key, entry)
-        result = measure_marker(image, marker, config, telemetry=snap, map_rgb=load_recorded_map(folder, snap),
+        result = measure_marker(image, marker, telemetry=snap, map_rgb=load_recorded_map(folder, snap),
                                 registration_cache=registration_cache, replay_vehicle_view=vehicle_view)
         if source:
             x, y, _, _ = source.frames[key]["crop_xywh"]

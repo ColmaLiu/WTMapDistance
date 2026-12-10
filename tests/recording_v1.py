@@ -3,9 +3,6 @@ import json
 
 from PIL import Image
 
-from wtmd.models import AppConfig
-
-
 def write_v1_event(run, frames, *, number=1, config=None, started_at="2000-01-01T00:00:00Z", telemetry=None):
     folder = run / f"event-{number:06}"
     folder.mkdir()
@@ -18,6 +15,6 @@ def write_v1_event(run, frames, *, number=1, config=None, started_at="2000-01-01
             entry["telemetry"] = telemetry
     trace = {"schema_version": 1, "session_kind": "recording", "session_id": folder.name,
              "status": "complete", "message": "captured", "started_at": started_at,
-             "context": {"config": (config or AppConfig()).to_dict()}, "files": files}
+             "context": {"config": config or {}}, "files": files}
     (folder / "trace.json").write_text(json.dumps(trace), encoding="utf-8")
     return folder

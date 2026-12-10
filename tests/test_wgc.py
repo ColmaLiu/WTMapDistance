@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from wtmd.models import AppConfig, MapRoi
+from wtmd.models import AppConfig
 from wtmd.game_capture import GameScreen, NoNewFrame, Target, Unavailable, WindowAPI
 from wtmd import dxgi
 from wtmd.wgc import NoFrameYet, WindowFrames
@@ -61,7 +61,7 @@ def test_dxgi_uses_present_qpc_and_skips_cursor_only_or_stale_frames(monkeypatch
 
 
 def test_framed_window_crops_relative_to_client_in_physical_pixels(monkeypatch):
-    t = Target((1, 2), (-20, 40, 80, 60), (2, 4, 12, 16), (300, 200), 1.5)
+    t = Target((1, 2), (-20, 40, 80, 60), (300, 200))
     bgra = np.zeros((85, 84, 4), np.uint8)
     bgra[22:82, 2:82, :3] = (0, 0, 255)
     bgra[28:52, 5:23, :3] = (200, 150, 80)
@@ -73,16 +73,15 @@ def test_framed_window_crops_relative_to_client_in_physical_pixels(monkeypatch):
     assert sample.start == sample.end == 5.0
     assert sample.rgb.shape == (60, 80, 3)
     assert sample.rgb[0, 0].tolist() == [255, 0, 0]
-    x, y, w, h = t.roi_px
-    assert np.all(sample.rgb[y:y+h, x:x+w] == [80, 150, 200])
+    assert np.all(sample.rgb[6:30, 3:21] == [80, 150, 200])
     with pytest.raises(Unavailable):
         game._client_image(bgra[:-1], t)
 
 
 @pytest.mark.parametrize("focus_changed_at,grabs", [(0, 0), (1, 1)])
 def test_grab_discards_on_focus_change(monkeypatch, focus_changed_at, grabs):
-    t = Target((10, 100), (0, 0, 200, 200), (40, 40, 20, 20), (200, 200), 1.)
-    changed = Target((20, 200), (0, 0, 200, 200), (40, 40, 20, 20), (200, 200), 1.)
+    t = Target((10, 100), (0, 0, 200, 200), (200, 200))
+    changed = Target((20, 200), (0, 0, 200, 200), (200, 200))
     game = GameScreen(AppConfig(), None)
     queried = iter([changed] if focus_changed_at == 0 else [t, changed])
     monkeypatch.setattr(game, "target", lambda: next(queried))
@@ -102,13 +101,8 @@ def test_non_game_has_no_capture_target():
         game.target()
 
 
-@pytest.mark.parametrize("x0,client_x,client_w,expected", [
-    (-1920, -1920, 1920, (800, 480, 320, 160)),  # secondary display, 150% DPI
-    (-1920, -1770, 1770, (700, 480, 320, 160)),  # windowed, game starts 150 px right
-    (-1920, -1920, 900, None),                    # screen ROI would include the desktop
-    (0, -1920, 1920, None),                       # index selects a different monitor
-])
-def test_game_client_bounds_and_monitor_dpi(monkeypatch, x0, client_x, client_w, expected):
+@pytest.mark.parametrize("client_x,client_w", [(-1920, 1920), (-1770, 1770), (-1920, 900)])
+def test_dxgi_captures_the_full_client_on_its_monitor(client_x, client_w):
     def info(h, ptr):
         ptr._obj.area.left, ptr._obj.area.top = -1920, 0
         ptr._obj.area.right, ptr._obj.area.bottom = 0, 1200
@@ -123,22 +117,14 @@ def test_game_client_bounds_and_monitor_dpi(monkeypatch, x0, client_x, client_w,
         return True
 
     api = SimpleNamespace(game=lambda: (1, 2), monitor=lambda *_: 3, info=info, rect=rect, origin=origin)
-    geo = SimpleNamespace(x=lambda: x0, y=lambda: 0, width=lambda: 1280, height=lambda: 800)
-    screen = SimpleNamespace(geometry=lambda: geo, devicePixelRatio=lambda: 1.5)
-    game = GameScreen(AppConfig(map_roi=MapRoi(.625, .6, .25, .2)), api)
-    monkeypatch.setattr(game, "screen", lambda: screen)
-    if expected:
-        assert game.target().rect_dip == expected
-    else:
-        target = game.target()
-        assert target.client == (client_x, 0, client_w, 1200) and target.roi_px == (0, 0, 0, 0)
-    if game.config.capture_method == "dxgi":
-        def partly_outside(h, ptr):
-            ptr._obj.x, ptr._obj.y = client_x, -1
-            return True
-        api.origin = partly_outside
-        with pytest.raises(Unavailable, match="同一块显示器"):
-            game.target()
+    game = GameScreen(AppConfig(), api)
+    assert game.target().client == (client_x, 0, client_w, 1200)
+    def partly_outside(h, ptr):
+        ptr._obj.x, ptr._obj.y = client_x, -1
+        return True
+    api.origin = partly_outside
+    with pytest.raises(Unavailable, match="同一块显示器"):
+        game.target()
 
 
 @pytest.mark.skipif(os.name != "nt" or os.getenv("WTMD_TEST_WGC") != "1",
@@ -161,9 +147,8 @@ def test_native_capture_tracks_a_changing_direct3d_window(monkeypatch, capture_m
     api = WindowAPI()
     rect, origin = wintypes.RECT(), wintypes.POINT()
     assert api.rect(hwnd, ctypes.byref(rect)) and api.origin(hwnd, ctypes.byref(origin))
-    dpr = window.devicePixelRatio()
     t = Target((hwnd, os.getpid()), (origin.x, origin.y, rect.right, rect.bottom),
-               (0, 0, 0, 0), (rect.right, rect.bottom), dpr)
+               (rect.right, rect.bottom))
     game = GameScreen(AppConfig(capture_method=capture_method), api)
     # The fixture passes only this process's freshly created window handle.
     monkeypatch.setattr(game, "target", lambda: t)

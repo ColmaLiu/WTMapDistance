@@ -4,8 +4,6 @@ import numpy as np
 from PySide6.QtGui import QImage, QScreen
 from PySide6.QtWidgets import QApplication
 
-from .models import MapRoi
-
 
 def screen_for_index(index: int) -> QScreen | None:
     screens = QApplication.screens()
@@ -23,16 +21,11 @@ def qimage_to_rgb(image: QImage) -> np.ndarray:
     return rgba[:, :, :3].copy()
 
 
-def capture_map_roi(screen_index: int, roi: MapRoi) -> np.ndarray | None:
+def capture_screen(screen_index: int) -> np.ndarray | None:
     screen = screen_for_index(screen_index)
-    if screen is None or not roi.is_valid():
+    if screen is None:
         return None
-    geometry = screen.geometry()
-    x = round(geometry.width() * roi.x_ratio)
-    y = round(geometry.height() * roi.y_ratio)
-    width = max(1, round(geometry.width() * roi.width_ratio))
-    height = max(1, round(geometry.height() * roi.height_ratio))
-    pixmap = screen.grabWindow(0, x, y, width, height)
+    pixmap = screen.grabWindow(0)
     if pixmap.isNull():
         return None
     return qimage_to_rgb(pixmap.toImage())

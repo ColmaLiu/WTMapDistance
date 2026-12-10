@@ -85,7 +85,7 @@ def test_view_comparison_accepts_only_small_screen_displacements():
     def at(x, y, size):
         return MapRegistration((x, y), (size, size), 40, .1)
     fit = at(100, 50, 200)
-    assert same_minimap_view(rect, None, rect, None)
+    assert not same_minimap_view(rect, None, rect, None)
     assert not same_minimap_view(rect, None, rect, fit)
     assert same_minimap_view(rect, fit, (101, 50, 200, 200), at(101, 50, 200))
     assert not same_minimap_view(rect, fit, rect, at(100, 50, 220))

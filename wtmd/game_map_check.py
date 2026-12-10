@@ -11,10 +11,10 @@ import sys
 
 import cv2
 
-from .detection import detect_regular_grid
+from .detection import detect_grid_spacing, detect_regular_grid
 from .game_map import _number, _pair, load_recorded_map
-from .measurement import inspect_scale, measure_marker
-from .models import AppConfig, MarkerCandidate
+from .measurement import measure_marker
+from .models import MarkerCandidate
 from .replay import analyze_path, parse_vehicle_views
 from .replay_io import event_file, read_client_frame, read_json_object, read_rgb_frame
 
@@ -40,6 +40,20 @@ def candidate_scale(telemetry, grid_px):
     return steps[0] / grid_px, "ok"
 
 
+def _recorded_grid_scale(frame, config):
+    """Reproduce the historical calibration solely for this offline comparison."""
+    if not isinstance(config, dict):
+        return None
+    if config.get("force_manual_grid") is True:
+        pitch = config.get("manual_grid_px")
+    elif config.get("force_manual_scale") is True:
+        pitch = detect_grid_spacing(frame)
+    else:
+        return None
+    step = config.get("manual_scale_m")
+    return step / pitch if _number(step) and step > 0 and _number(pitch) and pitch > 0 else None
+
+
 def _compare(folder: Path, replay: dict) -> dict:
     row = {"folder": replay["folder"], "vehicle_view": replay.get("vehicle_view")}
     if not replay["eligible"]:
@@ -63,13 +77,13 @@ def _compare(folder: Path, replay: dict) -> dict:
         full = read_client_frame(folder, key, entry["shape"])
         x, y, width, height = replay["localization"][key]["crop_xywh"]
         frame = full[y:y + height, x:x + width]
-        config = AppConfig()
+        recorded_config = None  # v1 grid annotations apply only to its recorded crop.
     else:
         frame = read_rgb_frame(folder, key, entry)
-        config = AppConfig.from_dict(trace["context"]["config"])
+        recorded_config = trace["context"].get("config")
     snap = entry.get("telemetry")
     measured = replay["measurement"] if key == replay["selected_frame"] else measure_marker(
-        frame, MarkerCandidate(**obs["selected"]), config, telemetry=snap, map_rgb=load_recorded_map(folder, snap),
+        frame, MarkerCandidate(**obs["selected"]), telemetry=snap, map_rgb=load_recorded_map(folder, snap),
         replay_vehicle_view=replay["vehicle_view"])
     row["player_status"] = measured["player_status"]
     player_xy = measured["player_xy"]
@@ -84,7 +98,7 @@ def _compare(folder: Path, replay: dict) -> dict:
         if any(error is None or error > tolerance for error in point_errors.values()):
             return {**row, "reason": "point_label_mismatch"}
     separation = math.dist(player_xy, measured["marker_xy"])
-    visual_scale = inspect_scale(frame, config).meters_per_pixel
+    visual_scale = _recorded_grid_scale(frame, recorded_config)
     row["visual_m"] = separation * visual_scale if visual_scale is not None else None
     pitches = detect_regular_grid(frame)
     grid_px = mean(pitches) if pitches and math.isclose(*pitches, rel_tol=0.05) else None

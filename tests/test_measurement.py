@@ -3,30 +3,16 @@ import pytest
 
 from wtmd import measurement as m
 from wtmd.map_registration import MapRegistration
-from wtmd.models import AppConfig, MarkerCandidate
+from wtmd.models import MarkerCandidate
 
 frame = np.zeros((100, 100, 3), np.uint8)
 
 
-def _unexpected(*_):
-    pytest.fail("measurement used an unrelated source of scale")
-
-
-def test_automatic_mode_without_telemetry_reports_no_scale(monkeypatch):
-    monkeypatch.setattr(m, "detect_grid_spacing", _unexpected)
+def test_without_telemetry_reports_no_scale():
     marker = MarkerCandidate(50, 60, 20, 20, 200, 4)
-    result = m.measure_marker(frame, marker, AppConfig(manual_scale_m=200, manual_grid_px=50))
+    result = m.measure_marker(frame, marker)
     assert result["distance_m"] is None
     assert result["scale"]["meters_per_pixel"] is None
-
-
-@pytest.mark.parametrize("manual,spacing,expected", [(True, 40, 5), (False, 50, 4),
-                                                      (True, 0, None), (False, None, None)])
-def test_grid_method_pairs_meters_per_cell_with_pixels_per_cell(monkeypatch, manual, spacing, expected):
-    monkeypatch.setattr(m, "detect_grid_spacing", _unexpected if manual else lambda _: spacing)
-    config = AppConfig(force_manual_scale=True, force_manual_grid=manual,
-                       manual_scale_m=200, manual_grid_px=spacing or 0)
-    assert m.inspect_scale(frame, config).meters_per_pixel == expected
 
 
 def test_marker_choice_uses_first_frame_on_ties(monkeypatch):
@@ -52,9 +38,8 @@ def map_sample():
 def test_map_pose_and_scale_follow_the_registered_axes(monkeypatch, map_sample):
     fit = MapRegistration((20, 10), (100, 200), 24, 0.25)
     monkeypatch.setattr(m.MapRegistrar, "register", lambda *args: fit)
-    monkeypatch.setattr(m, "inspect_scale", _unexpected)
     marker = MarkerCandidate(82, 100, 20, 20, 200, 4)
-    result = m.measure_marker(frame, marker, AppConfig(), telemetry=map_sample, map_rgb=frame)
+    result = m.measure_marker(frame, marker, telemetry=map_sample, map_rgb=frame)
     assert result["player_xy"] == (70, 60)
     assert result["scale"]["meters_per_pixel_xy"] == (5, 2)
     assert result["distance_m"] == pytest.approx(100)
@@ -76,7 +61,7 @@ def test_map_pose_and_scale_follow_the_registered_axes(monkeypatch, map_sample):
 ])
 def test_telemetry_failure_is_distinct_from_an_empty_player_list(sample, reason, message):
     marker = MarkerCandidate(50, 60, 20, 20, 200, 4)
-    result = m.measure_marker(frame, marker, AppConfig(), telemetry=sample)
+    result = m.measure_marker(frame, marker, telemetry=sample)
     assert result["player_status"] == reason and message in result["player_message"]
     assert result["player_xy"] is None and result["distance_m"] is None
 
@@ -84,33 +69,48 @@ def test_telemetry_failure_is_distinct_from_an_empty_player_list(sample, reason,
 def test_valid_position_without_basemap_explains_image_failure(map_sample):
     marker = MarkerCandidate(50, 60, 20, 20, 200, 4)
     map_sample["map_image_status"] = "timeout"
-    result = m.measure_marker(frame, marker, AppConfig(), telemetry=map_sample)
+    result = m.measure_marker(frame, marker, telemetry=map_sample)
     assert result["player_status"] == "map_image_unavailable"
     assert "底图接口请求超时" in result["player_message"]
     assert result["player_xy"] is None and result["distance_m"] is None
 
 
-def test_older_pose_is_unavailable_even_with_manual_scale(monkeypatch, map_sample):
+def test_older_pose_is_unavailable_even_with_registered_scale(monkeypatch, map_sample):
     fit = MapRegistration((20, 10), (100, 200), 24, 0.25)
     monkeypatch.setattr(m.MapRegistrar, "register", lambda *args: fit)
     marker = MarkerCandidate(50, 60, 20, 20, 200, 4)
-    config = AppConfig(force_manual_grid=True, manual_grid_px=15, manual_scale_m=30)
     map_sample["age_ms"] = 800
-    result = m.measure_marker(frame, marker, config, telemetry=map_sample, map_rgb=frame)
+    result = m.measure_marker(frame, marker, telemetry=map_sample, map_rgb=frame)
     assert result["player_xy"] is None and result["player_status"] == "stale_player"
-    assert result["scale"]["meters_per_pixel_xy"] == (2, 2)
+    assert result["scale"]["meters_per_pixel_xy"] == (5, 2)
     assert result["distance_m"] is None
 
 
-@pytest.mark.parametrize("age, pitch, expected", [(100, (25, 25), 4), (1501, (25, 25), None),
-                                                  (100, (25, 50), None)])
-def test_unregistered_map_needs_recent_consistent_grid(monkeypatch, map_sample, age, pitch, expected):
-    monkeypatch.setattr(m, "detect_regular_grid", lambda _: pitch)
-    map_sample["age_ms"] = age
+def test_visible_grid_without_basemap_registration_cannot_set_the_scale(map_sample):
+    visible_grid = frame.copy()
+    visible_grid[::25, :] = 220
+    visible_grid[:, ::25] = 220
     marker = MarkerCandidate(50, 60, 20, 20, 200, 4)
-    result = m.measure_marker(frame, marker, AppConfig(), telemetry=map_sample)
-    assert result["scale"]["meters_per_pixel"] == expected
+    result = m.measure_marker(visible_grid, marker, telemetry=map_sample)
+    assert result["scale"]["meters_per_pixel"] is None
     assert result["player_xy"] is None and result["distance_m"] is None
+
+
+@pytest.mark.parametrize("sample,message", [
+    ({"status": "pending"}, "等待 8111 地图数据"),
+    ({"status": "no_active_map"}, "尚未报告活动地图"),
+    ({"status": "transport_unavailable"}, "读取组件不可用"),
+    ({"status": "stale"}, "地图数据已过期"),
+    ({"status": "connection_error", "request_diagnostics": {"endpoint": "/map_info.json"}}, "地图信息接口连接失败"),
+    ({"status": "no_player", "player_status": "connection_error", "map_image_status": "pending"}, "等待 8111 地图底图"),
+    ({"status": "ok", "map_image_status": "timeout"}, "底图接口请求超时"),
+    ({"status": "ok", "map_image_status": "timeout",
+      "map_image_request": {"endpoint": "/map_info.json"}}, "地图信息接口请求超时"),
+    ({"status": "ok", "map_image_status": "invalid_image"}, "底图无法解码"),
+    (None, "缺少 8111 地图数据"),
+])
+def test_missing_basemap_message_reports_failing_endpoint(sample, message):
+    assert message in m.map_unavailable_message(sample)
 
 
 @pytest.mark.parametrize("kind,view,status,available", [
@@ -134,7 +134,7 @@ def test_ground_position_requires_same_frame_8111_identity(monkeypatch, map_samp
     fit = MapRegistration((20, 10), (100, 200), 24, 0.25)
     monkeypatch.setattr(m.MapRegistrar, "register", lambda *args: fit)
     marker = MarkerCandidate(82, 100, 20, 20, 200, 4)
-    result = m.measure_marker(frame, marker, AppConfig(), telemetry=map_sample, map_rgb=frame,
+    result = m.measure_marker(frame, marker, telemetry=map_sample, map_rgb=frame,
                               replay_vehicle_view=view)
     assert result["player_status"] == status
     assert (result["player_xy"] is not None) == available
@@ -142,7 +142,7 @@ def test_ground_position_requires_same_frame_8111_identity(monkeypatch, map_samp
     if status == "air_vehicle" and view is not None:
         assert result["controlled_player_distance_m"] == pytest.approx(100)
         map_sample["age_ms"] = 700
-        stale = m.measure_marker(frame, marker, AppConfig(), telemetry=map_sample, map_rgb=frame,
+        stale = m.measure_marker(frame, marker, telemetry=map_sample, map_rgb=frame,
                                  replay_vehicle_view=view)
         assert stale["controlled_player_distance_m"] is None
     else:

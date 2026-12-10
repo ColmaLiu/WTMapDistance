@@ -1,10 +1,9 @@
-"""Capture the foreground War Thunder client and locate the optional fallback region."""
+"""Capture the foreground War Thunder client in physical screen pixels."""
 from __future__ import annotations
 
 import ctypes as C
 from ctypes import wintypes as W
 from dataclasses import dataclass
-from math import floor
 from pathlib import PureWindowsPath
 
 from .dxgi import DesktopFrames
@@ -29,11 +28,6 @@ def _api(lib, name, args, result):
     function.argtypes = args
     function.restype = result
     return function
-
-
-def _native_px(dips, dpr):
-    # Qt's qRound rounds positive halves up (Python round ties to even).
-    return floor(dips * dpr + .5)
 
 
 class WindowAPI:
@@ -85,13 +79,8 @@ class WindowAPI:
 class Target:
     identity: tuple[int, int]
     client: tuple[int, int, int, int]
-    rect_dip: tuple[int, int, int, int]
     screen_px: tuple[int, int]
-    dpr: float
 
-    @property
-    def roi_px(self):
-        return tuple(_native_px(n, self.dpr) for n in self.rect_dip)
 
 class GameScreen:
     def __init__(self, config: AppConfig, api: WindowAPI):
@@ -105,15 +94,8 @@ class GameScreen:
         if frames is not None:
             frames.close()
 
-    def screen(self):
-        from PySide6.QtGui import QGuiApplication
-        screens = QGuiApplication.screens()
-        if 0 <= self.config.screen_index < len(screens):
-            return screens[self.config.screen_index]
-        return None
-
     def target(self) -> Target:
-        api, roi = self.api, self.config.map_roi
+        api = self.api
         identity = api.game()
         if not identity:
             raise Unavailable("等待战争雷霆成为前台窗口")
@@ -134,23 +116,7 @@ class GameScreen:
             or origin.y + client.bottom > m.bottom
         ):
             raise Unavailable("请将游戏窗口完整移到同一块显示器上再截图")
-        screen = self.screen()
-        if screen is None:
-            return Target(identity, client_px, (0, 0, 0, 0), (width, height), 1.)
-        geo, dpr = screen.geometry(), screen.devicePixelRatio()
-        # On Windows Qt scales screen sizes, but keeps their native desktop origins.
-        if ((geo.x(), geo.y()) != (m.left, m.top) or
-                abs(geo.width() * dpr - width) > 2 or abs(geo.height() * dpr - height) > 2):
-            return Target(identity, client_px, (0, 0, 0, 0), (width, height), 1.)
-        # The configured fallback uses the same screen-space ratios as the overlay.
-        x = round(geo.width() * roi.x_ratio + (m.left - origin.x) / dpr)
-        y = round(geo.height() * roi.y_ratio + (m.top - origin.y) / dpr)
-        w, h = round(geo.width() * roi.width_ratio), round(geo.height() * roi.height_ratio)
-        if (w < 1 or h < 1 or min(x, y) < 0 or
-                _native_px(x, dpr) + _native_px(w, dpr) > client.right or
-                _native_px(y, dpr) + _native_px(h, dpr) > client.bottom):
-            x = y = w = h = 0
-        return Target(identity, client_px, (x, y, w, h), (width, height), dpr)
+        return Target(identity, client_px, (width, height))
 
     def _read(self, target):
         if self._active_target != target:

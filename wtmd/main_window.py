@@ -27,7 +27,6 @@ class MainWindow(QMainWindow):
     monitoringToggled = Signal(bool)
     testRequested = Signal()
     previewRequested = Signal()
-    calibrateRequested = Signal()
     saveRequested = Signal(object)
     closing = Signal()
 
@@ -76,7 +75,6 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._measurement_page(), "测距")
         self.settings = SettingsPage()
         self.settings.saveRequested.connect(self.saveRequested)
-        self.settings.calibrateRequested.connect(self.calibrateRequested)
         self.tabs.addTab(self.settings, "设置")
         self.log = QPlainTextEdit()
         self.log.setObjectName("eventLog")

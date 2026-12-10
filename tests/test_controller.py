@@ -58,29 +58,22 @@ def test_listener_failure_clears_last_distance_and_retry_restores_instructions(c
     assert window.monitoring_status.property("state") == "active"
 
 
-def test_settings_show_save_and_calibration_outcomes_in_place(controller, monkeypatch):
+def test_settings_show_save_outcomes_in_place(controller, monkeypatch):
     page = controller.window.settings
     saved = []
     monkeypatch.setattr(controller.store, "save", saved.append, raising=False)
-    page.roi_x.setValue(.98)
+    page.screen_index.setValue(2)
     page.save_button.click()
-    assert not saved and "备用截图区域" in page.feedback_label.text()
-    page.roi_x.setValue(.5)
-    page.save_button.click()
-    assert saved == [controller.config] and controller.config.map_roi.x_ratio == .5
+    assert saved == [controller.config] and controller.config.screen_index == 2
     assert page.feedback_label.property("state") == "success"
 
     def disk_error(_):
         raise OSError("只读")
 
     monkeypatch.setattr(controller.store, "save", disk_error)
-    page.roi_x.setValue(.45)
+    page.screen_index.setValue(1)
     page.save_button.click()
-    assert controller.config.map_roi.x_ratio == .5 and "只读" in page.feedback_label.text()
-    monkeypatch.setattr(module, "is_war_thunder_foreground", lambda: False)
-    monkeypatch.setattr(controller.overlay, "show_message", lambda *_: None)
-    page.calibrate_button.click()
-    assert "切到游戏" in page.feedback_label.text()
+    assert controller.config.screen_index == 2 and "只读" in page.feedback_label.text()
     assert page.feedback_label.property("state") == "error"
 
 
@@ -104,22 +97,23 @@ def test_focus_loss_cancels_scheduled_work_and_forgets_baseline(controller, monk
 def test_selected_frame_keeps_its_capture_time_map_and_player(controller, monkeypatch):
     pixels = np.zeros((100, 100, 3), np.uint8)
     roi = (15, 10, 80, 85)
-    controller._baseline = module.LiveFrame(module.Sample(9.8, 9.8, pixels), "screen", roi)
+    basemap = np.full((64, 64, 3), 42, np.uint8)
+    controller._baseline = module.LiveFrame(module.Sample(9.8, 9.8, pixels, {"map_image_sha256": "test"}), "screen", basemap)
     controller._event_config = AppConfig(restrict_to_game=False)
     controller._trigger_at = 10.
     controller._busy = True
     shots = [module.Sample(t, t, np.full_like(pixels, i + 1))
              for i, t in enumerate((9.99, 10.12, 10.35))]
     snapshots = []
-    basemap = np.full((64, 64, 3), 42, np.uint8)
 
     def snapshot(t):
         snapshots.append(t)
-        return {"captured_at": t}
+        return {"captured_at": t, "map_image_sha256": "test"}
 
     controller._sampler = SimpleNamespace(snapshot=snapshot, stop=lambda: None,
                                           map_image=lambda s: basemap if s["captured_at"] == 10.12 else None)
-    target = SimpleNamespace(roi_px=roi)
+    target = object()
+    controller._locator = SimpleNamespace(locate=lambda *args: roi, registration=MapRegistration((0, 0), (100, 100), 20, .2))
     class FakeGame:
         config = controller._event_config
         def target(self):
@@ -139,7 +133,7 @@ def test_selected_frame_keeps_its_capture_time_map_and_player(controller, monkey
     item = SimpleNamespace(key="120", selected=marker, candidates=[marker])
     monkeypatch.setattr(module, "select_marker_frame", lambda *_: ([], [item], item))
 
-    def measure(image, selected, config, *, telemetry, map_rgb, registration_cache):
+    def measure(image, selected, *, telemetry, map_rgb, registration_cache):
         assert np.all(image == 2) and image.shape == (85, 80, 3) and selected == marker
         assert telemetry["captured_at"] == 10.12 and map_rgb is basemap
         assert registration_cache is controller._registrar
@@ -153,7 +147,7 @@ def test_selected_frame_keeps_its_capture_time_map_and_player(controller, monkey
     until_idle(controller)
     assert len(results) == 1 and results[0].distance_m == 100
     assert controller._baseline.sample.end == 10.35
-    assert "自动定位失败" in controller.window.region_status.text()
+    assert "全画面自动定位" in controller.window.region_status.text()
 
 
 def test_locates_each_full_frame_and_skips_moved_or_zoomed_map():
@@ -170,7 +164,7 @@ def test_locates_each_full_frame_and_skips_moved_or_zoomed_map():
             return box
     def shot(t, geometry="window"):
         return module.LiveFrame(module.Sample(t, t, full, {"map_image_sha256": "current"}),
-                                geometry, None, tex)
+                                geometry, tex)
     frames = {str(i): shot(i) for i in range(1, 4)}
     frames["4"] = shot(4, "resized client")
     region, baseline, after = prepare_event(Locator(), shot(0), frames)
@@ -182,7 +176,9 @@ def test_locates_each_full_frame_and_skips_moved_or_zoomed_map():
 def test_preview_while_game_in_background_uses_last_game_frame(controller, monkeypatch):
     now = monotonic()
     rgb = np.zeros((60, 90, 3), np.uint8)
-    frame = module.LiveFrame(module.Sample(now, now, rgb), "game", (10, 20, 30, 24))
+    frame = module.LiveFrame(module.Sample(now, now, rgb, {"map_image_sha256": "test"}), "game", rgb)
+    controller._locator = SimpleNamespace(locate=lambda *args: (10, 20, 30, 24),
+                                          registration=MapRegistration((0, 0), (90, 60), 20, .2))
     live = controller.window.current_config()
     controller._preview_frame = frame
     controller._preview_settings = live.capture_settings
@@ -197,10 +193,35 @@ def test_preview_while_game_in_background_uses_last_game_frame(controller, monke
     assert "秒前" in controller.window.region_status.text()
 
 
-def test_no_map_texture_and_configured_roi_outside_window_reports_no_location():
-    frame = module.LiveFrame(module.Sample(1., 1., np.zeros((30, 50, 3), np.uint8)), "game", None)
-    with pytest.raises(ValueError, match="无法自动定位按键前的小地图"):
+def test_missing_map_reports_the_frame_telemetry_failure():
+    sample = module.Sample(1., 1., np.zeros((30, 50, 3), np.uint8), {"status": "connection_error"})
+    frame = module.LiveFrame(sample, "game")
+    with pytest.raises(module.MapLocationError, match="8111.*连接失败"):
         prepare_event(None, frame, {"120": frame})
+
+
+def test_failed_localization_keeps_8111_diagnostics_in_hotkey_trace(controller, monkeypatch, tmp_path):
+    from wtmd.debug_trace import DebugSession
+    from scripts.replay_debug import analyze_session
+
+    now = monotonic()
+    pixels = np.zeros((30, 50, 3), np.uint8)
+    telemetry = {"status": "connection_error", "request_diagnostics": {"endpoint": "/map_info.json"}}
+    controller._baseline = module.LiveFrame(module.Sample(now, now, pixels, telemetry), "game")
+    controller._post_frames["220"] = module.LiveFrame(module.Sample(now + .22, now + .22, pixels, telemetry), "game")
+    controller._trigger_at = now
+    controller._event_config = AppConfig()
+    controller._busy = True
+    session = controller._debug_session = DebugSession({}, root=tmp_path, started_monotonic=now)
+    monkeypatch.setattr(module, "is_war_thunder_foreground", lambda: True)
+    monkeypatch.setattr(controller.overlay, "show_message", lambda *_: None)
+    controller._finish_hotkey_capture(controller._generation)
+    until_idle(controller)
+    result = analyze_session(session.folder)
+    assert result["outcome"] == "minimap_location_failed" and result["distance_m"] is None
+    assert result["baseline_telemetry"] == telemetry
+    assert result["post_frames"]["220"]["telemetry"] == telemetry
+    assert "地图信息接口连接失败" in controller.window.detection_status.text()
 
 
 def test_hotkey_queued_behind_capture_uses_prior_native_frame(controller, monkeypatch):

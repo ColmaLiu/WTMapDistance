@@ -12,8 +12,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from wtmd.cli import configure_console
 from wtmd.game_map import load_recorded_map
-from wtmd.measurement import inspect_scale, measure_marker, select_marker_frame
-from wtmd.models import AppConfig
+from wtmd.measurement import ScaleReading, measure_marker, select_marker_frame
 from wtmd.replay import analyze_event
 from wtmd.replay_io import event_file, read_rgb_frame
 
@@ -25,6 +24,16 @@ def analyze_session(folder: Path, *, vehicle_view: str = "unknown") -> dict:
     files = trace.get("files", {})
     baseline_entry = files.get("baseline")
     if not baseline_entry:
+        if trace.get("session_kind") == "hotkey" and trace.get("status") == "failed":
+            for event in trace.get("events", []):
+                if event.get("stage") == "minimap_location_failed":
+                    details = event.get("details", {})
+                    if not isinstance(details.get("reason"), str) or not details["reason"]:
+                        raise ValueError("小地图定位失败事件缺少原因")
+                    return {"session": trace.get("session_id"), "recorded_status": "failed",
+                            "outcome": "minimap_location_failed", "reason": details["reason"],
+                            "baseline_telemetry": details.get("baseline_telemetry"),
+                            "post_frames": details.get("post_frames"), "distance_m": None}
         raise ValueError("调试会话中没有 baseline.png")
     baseline = read_rgb_frame(folder, "baseline", baseline_entry)
     keys = sorted((k for k in files if re.fullmatch(r"after-\d+ms", k)), key=lambda k: int(k[6:-2]))
@@ -32,20 +41,18 @@ def analyze_session(folder: Path, *, vehicle_view: str = "unknown") -> dict:
         baseline, ((key, read_rgb_frame(folder, key, files[key])) for key in keys)
     )
     selected = best.selected if best else None
-    scale_frame = read_rgb_frame(folder, best.key, files[best.key]) if best else baseline
-    context = trace.get("context", {})
-    config = AppConfig.from_dict(context.get("live_config", context.get("config")))
     if selected is not None:
+        scale_frame = read_rgb_frame(folder, best.key, files[best.key])
         recordings = (item["details"] for item in trace.get("events", [])
                       if item.get("stage") == "post_frame_captured")
         telemetry = next((item.get("telemetry") for item in recordings
                           if best.key == f"after-{item.get('requested_delay_ms')}ms"), None)
         map_rgb = load_recorded_map(folder, telemetry, debug_session=True) if telemetry else None
-        measurement = measure_marker(scale_frame, selected, config, telemetry=telemetry, map_rgb=map_rgb,
+        measurement = measure_marker(scale_frame, selected, telemetry=telemetry, map_rgb=map_rgb,
                                      replay_vehicle_view=vehicle_view)
     else:
         measurement = {"player_xy": None, "player_status": "no_marker",
-                       "scale": asdict(inspect_scale(scale_frame, config)), "distance_m": None}
+                       "scale": asdict(ScaleReading()), "distance_m": None}
     return {
         "session": trace.get("session_id"),
         "recorded_status": trace.get("status"),

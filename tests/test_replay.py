@@ -7,7 +7,6 @@ import pytest
 from PIL import Image
 
 from scripts.replay_debug import analyze_session
-from wtmd.models import AppConfig
 from wtmd.replay import analyze_event, analyze_path, main, match_live_frames
 from recording_v1 import write_v1_event
 
@@ -22,7 +21,7 @@ def _record(run: Path, number=1, marker=True):
     cv2.fillPoly(after, [np.array([(100, 100), (115, 106), (100, 114)])], yellow)
     if marker:
         cv2.circle(after, (240, 210), 13, yellow, -1)
-    config = AppConfig(manual_scale_m=100, manual_grid_px=50, force_manual_scale=True, force_manual_grid=True)
+    config = {"manual_scale_m": 100, "manual_grid_px": 50, "force_manual_scale": True, "force_manual_grid": True}
     frames = [("before-00", -195, before), ("baseline", -95, before)]
     frames.extend((f"after-{i:02}", offset, after) for i, offset in enumerate((115, 215, 345, 585)))
     return write_v1_event(run, frames, number=number, config=config)
@@ -43,7 +42,7 @@ def test_visual_arrow_alone_is_not_a_ground_origin_in_v1_label_metrics(tmp_path)
     report = analyze_event(folder)
     assert report["eligible"] and report["outcome"] == "no_ground_player"
     assert report["selected_frame"] == "after-00"
-    assert report["measurement"]["scale"]["meters_per_pixel"] == 2
+    assert report["measurement"]["scale"]["meters_per_pixel"] is None
     assert report["measurement"]["distance_m"] is None
     assert report["timing_ms"]["baseline"] < 0 < report["timing_ms"]["after-00"]
     assert report["evaluation"]["event_presence"] == "tp"
@@ -120,7 +119,23 @@ def test_debug_entry_uses_same_scale_and_selected_frame(tmp_path):
     debug_report = analyze_session(folder)
     assert debug_report["selected_frame"] == "after-120ms"
     assert debug_report["distance_m"] == current["measurement"]["distance_m"]
+    assert debug_report["scale"]["meters_per_pixel"] is None
     assert debug_report["player_xy"] == current["measurement"]["player_xy"]
+
+
+def test_debug_replays_recorded_localization_failure_without_a_crop(tmp_path):
+    telemetry = {"status": "connection_error", "request_diagnostics": {"endpoint": "/map_info.json"}}
+    details = {"reason": "8111 地图信息接口连接失败", "baseline_telemetry": telemetry,
+               "post_frames": {"120": {"offset_ms": 125, "telemetry": telemetry}}}
+    trace = {"session_kind": "hotkey", "session_id": "event", "status": "failed", "files": {},
+             "events": [{"stage": "minimap_location_failed", "details": details}]}
+    _write(tmp_path, "trace.json", trace)
+    report = analyze_session(tmp_path)
+    assert report["outcome"] == "minimap_location_failed" and report["distance_m"] is None
+    assert all(report[key] == value for key, value in details.items())
+    _write(tmp_path, "trace.json", dict(trace, events=[]))
+    with pytest.raises(ValueError, match="baseline.png"):
+        analyze_session(tmp_path)
 
 
 @pytest.mark.parametrize("damage", ["outside", "missing", "shape", "timestamp", "garbage", "badlabel"])

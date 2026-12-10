@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from datetime import datetime
 from math import hypot
 from time import monotonic
@@ -9,9 +9,9 @@ import traceback
 
 import numpy as np
 from PySide6.QtCore import QObject, QTimer
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication
 
-from .capture import capture_map_roi
+from .capture import capture_screen
 from .config import ConfigStore
 from .debug_trace import DebugSession
 from .detection import (
@@ -26,16 +26,14 @@ from .detection import (
 from .game_capture import GameScreen, NoNewFrame, Unavailable, WindowAPI
 from .game_map import GameMapSampler
 from .hotkey import HotkeyListener, hotkey_to_qt_sequence, validate_hotkey
-from .live_minimap import LiveFrame, crop, locate_frame, prepare_event
+from .live_minimap import LiveFrame, MapLocationError, crop, locate_frame, prepare_event
 from .map_registration import MapRegistrar
-from .grid_calibration import GridCalibrationDialog
 from .main_window import MainWindow
 from .measurement import LIVE_FINISH_DELAY_MS, LIVE_POST_DELAYS_MS, measure_marker, select_marker_frame
 from .minimap_locator import MiniMapLocator
 from .models import (
     AppConfig,
     DistanceResult,
-    MapRoi,
     MarkerCandidate,
     Sample,
     format_distance,
@@ -84,7 +82,6 @@ class ApplicationController(QObject):
         self.window.monitoringToggled.connect(self.set_monitoring)
         self.window.testRequested.connect(self.test_current_map)
         self.window.previewRequested.connect(self.preview_overlay)
-        self.window.calibrateRequested.connect(self.calibrate_grid)
         self.window.saveRequested.connect(self.save_config)
         self.window.closing.connect(self.app.quit)
         self.overlay_editor.placementChanged.connect(self.save_overlay_placement)
@@ -145,12 +142,8 @@ class ApplicationController(QObject):
             self._sampler = None
 
     def save_config(self, config: AppConfig) -> None:
-        problem = ""
-        if not config.map_roi.is_valid():
-            problem = "备用截图区域必须有面积，且完整位于显示器内"
-        elif not validate_hotkey(config.hotkey):
+        if not validate_hotkey(config.hotkey):
             problem = f"小队标记键无效：{config.hotkey}"
-        if problem:
             self.window.settings.set_feedback(problem, error=True)
             self._log(problem)
             return
@@ -197,7 +190,7 @@ class ApplicationController(QObject):
                 game = self._game_screen = GameScreen(live, self._window_api)
             try:
                 target = game.target()
-                frame = LiveFrame(game.grab(target), target, target.roi_px if target.roi_px[2] else None)
+                frame = LiveFrame(game.grab(target), target)
             except NoNewFrame:
                 self._capture_problem = ""
                 return None
@@ -208,19 +201,12 @@ class ApplicationController(QObject):
         else:
             self._release_game_capture()
             start = monotonic()
-            rgb = capture_map_roi(live.screen_index, MapRoi(0, 0, 1, 1))
+            rgb = capture_screen(live.screen_index)
             if rgb is None:
                 return None
             sample = Sample(start, monotonic(), rgb)
             height, width = rgb.shape[:2]
-            roi = live.map_roi
-            configured = None
-            if roi.is_valid():
-                x, y = round(width * roi.x_ratio), round(height * roi.y_ratio)
-                w, h = round(width * roi.width_ratio), round(height * roi.height_ratio)
-                if w > 0 and h > 0 and x + w <= width and y + h <= height:
-                    configured = (x, y, w, h)
-            frame = LiveFrame(sample, ("desktop", live.screen_index, width, height), configured)
+            frame = LiveFrame(sample, ("desktop", live.screen_index, width, height))
         self._capture_problem = ""
         sample = frame.sample
         if self._sampler:
@@ -346,7 +332,17 @@ class ApplicationController(QObject):
         try:
             try:
                 region, baseline, post = future.result()
-            except ValueError as exc:
+            except MapLocationError as exc:
+                if self._debug_session:
+                    self._debug_event(
+                        "minimap_location_failed", reason=str(exc),
+                        baseline_telemetry=self._baseline.sample.telemetry,
+                        post_frames={
+                            delay: {"offset_ms": self._debug_session.elapsed_ms(frame.sample.start),
+                                    "telemetry": frame.sample.telemetry}
+                            for delay, frame in self._post_frames.items()
+                        },
+                    )
                 self.window.region_status.setText("定位失败")
                 self._fail(str(exc), stage="minimap_location")
                 return
@@ -429,8 +425,7 @@ class ApplicationController(QObject):
         self, frame: np.ndarray, marker: MarkerCandidate, telemetry: dict | None = None,
         map_rgb: np.ndarray | None = None,
     ) -> DistanceResult | None:
-        config = self._event_config or self.window.current_config()
-        measurement = measure_marker(frame, marker, config, telemetry=telemetry, map_rgb=map_rgb,
+        measurement = measure_marker(frame, marker, telemetry=telemetry, map_rgb=map_rgb,
                                      registration_cache=self._registrar)
         scale = measurement["scale"]
         player_message = measurement.get("player_message") or "8111 地面载具位置不可用"
@@ -444,7 +439,7 @@ class ApplicationController(QObject):
             return None
         if measurement["distance_m"] is None:
             self._fail(
-                "无法确定地图比例尺，请校准并启用网格测距",
+                "无法从 8111 地图边界确定比例尺",
                 stage="scale_resolution",
             )
             return None
@@ -633,60 +628,39 @@ class ApplicationController(QObject):
         return comparisons
 
     def test_current_map(self) -> None:
-        self._preview_map(calibration=False)
-
-    def _preview_map(self, *, calibration: bool) -> None:
         if self._busy:
-            message = "正在处理地图，请稍后再试"
-            if calibration:
-                self.window.settings.set_feedback(message, error=True)
-            self._log(message)
+            self._log("正在处理地图，请稍后再试")
             return
         self.window.begin_measurement("正在定位小地图")
         live = self.window.current_config()
         frame = None
         if not live.game_only or is_war_thunder_foreground():
             frame = self._capture(live)
-        if frame is None and self._preview_frame is not None:
+        if frame is None and self._preview_settings == live.capture_settings:
             frame = self._preview_frame
-            if self._preview_settings != live.capture_settings:
-                frame = replace(frame, configured_roi=None)
         if frame is None:
-            self._preview_error(self._capture_problem or "请先在开启监听时切到游戏显示小地图，再返回测试或校准", calibration)
+            self._fail(self._capture_problem or "请先在开启监听时切到游戏显示小地图，再返回测试")
             return
         self._busy = True
         future = self._worker.submit(locate_frame, self._locator, frame)
         self._when_ready(self._generation, future,
-                         lambda result: self._preview_ready(result, frame, calibration))
+                         lambda result: self._preview_ready(result, frame))
 
-    def _preview_error(self, message: str, calibration: bool) -> None:
-        if calibration:
-            self.window.settings.set_feedback(message, error=True)
-        self._fail(message)
-
-    def _preview_ready(self, future, frame: LiveFrame, calibration: bool) -> None:
+    def _preview_ready(self, future, frame: LiveFrame) -> None:
         self._busy = False
         try:
             region = future.result()
-        except Exception as exc:
-            self._preview_error(f"小地图定位失败：{exc}", calibration)
-            return
-        if region is None:
+        except MapLocationError as exc:
             self.window.region_status.setText("定位失败")
-            self._preview_error("无法自动定位小地图，配置区域也未落在游戏画面内", calibration)
+            self._fail(str(exc))
+            return
+        except Exception as exc:
+            self._fail(f"小地图定位失败：{exc}")
             return
         age = max(0, monotonic() - frame.sample.end)
         self.window.region_status.setText(f"{region.source} · {age:.1f} 秒前的画面")
         sample = crop(frame, region)
         self.window.show_preview(sample.rgb)
-        if calibration:
-            self.window.set_detection_status("校准网格")
-            dialog = GridCalibrationDialog(sample.rgb, self.window)
-            if dialog.exec() == QDialog.DialogCode.Accepted:
-                spacing = dialog.spacing_px()
-                self.window.settings.grid_spacing.setValue(spacing)
-                self._log(f"手动网格间距已设为 {spacing:.1f} px，请保存设置")
-            return
         candidates = detect_marker_candidates(sample.rgb)
         if not candidates:
             self._fail("当前地图中未识别到黄色候选")
@@ -708,9 +682,6 @@ class ApplicationController(QObject):
             self.config.overlay_y_ratio,
             self.config.overlay_scale,
         )
-
-    def calibrate_grid(self) -> None:
-        self._preview_map(calibration=True)
 
     def _fail(
         self,
