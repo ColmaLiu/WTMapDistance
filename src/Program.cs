@@ -82,7 +82,7 @@ namespace WTMapRecorder
 
     internal static class Program
     {
-        internal const string Version = "0.6.7";
+        internal const string Version = "0.6.8";
         private static readonly ManualResetEvent Stop = new ManualResetEvent(false);
         internal static int Main(string[] args)
         {

@@ -26,7 +26,7 @@ internal sealed class TelemetryTest
         internal int DelayNextObjectMs;
         private int generationReads;
         private volatile bool stop;
-        internal volatile int Mode, Images;
+        internal volatile int Mode, Images, Hud = 1, Generation = 1;
         internal volatile string ObjectsBody;
         internal int Port { get { return ((IPEndPoint)server.LocalEndpoint).Port; } }
 
@@ -70,9 +70,9 @@ internal sealed class TelemetryTest
                         bool truncate = false;
                         if (path == "/map_info.json")
                         {
-                            int gen = Mode == 3 ? 5 + (++generationReads % 2) : Mode == 4 ? 9 : 1;
+                            int gen = Mode == 3 ? 5 + (++generationReads % 2) : Mode == 4 ? 9 : Generation;
                             string info = "{\"valid\":true,\"map_generation\":" + gen
-                                + ",\"map_min\":[-1200,-1400],\"map_max\":[1200,1400],\"grid_steps\":[100,125]}";
+                                + ",\"hud_type\":" + Hud + ",\"map_min\":[-1200,-1400],\"map_max\":[1200,1400],\"grid_steps\":[100,125]}";
                             body = Encoding.UTF8.GetBytes(Mode == 2 ? "{\"valid\":false}" : info);
                         }
                         else if (path == "/map_obj.json")
@@ -91,6 +91,7 @@ internal sealed class TelemetryTest
                             if (Mode == 11) objects = "";
                             string overrideBody = ObjectsBody;
                             if (overrideBody != null) { objects = overrideBody; closeDelimited = true; }
+                            if (objects.Contains("\"aircraft\"")) Hud = 2;
                             body = Encoding.UTF8.GetBytes(objects);
                         }
                         else if (path == "/map.img?gen=1" || path == "/map.img?gen=9")
@@ -140,6 +141,104 @@ internal sealed class TelemetryTest
     }
 
     private static void Check(bool result) { if (!result) throw new Exception("Telemetry assertion failed"); }
+
+    private const string GroundPlayer = "{\"type\":\" Ground_Model \",\"icon\":\" PLAYER \",\"x\":0.25,\"y\":0.5,\"color\":\"#fac81e\"}";
+    private const string Drone = "{\"type\":\"aircraft\",\"icon\":\"Player\",\"x\":0.9,\"y\":0.1}";
+    private const string Candidate = "{\"type\":\"GROUND_MODEL\",\"icon\":\"Tank\",\"color\":\" #FAC81E \",\"x\":0.252,\"y\":0.503,\"private\":1}";
+
+    private static Telemetry.MapObjects ParseObjects(params string[] records)
+    {
+        string shape;
+        return Telemetry.ReadObjects(new JavaScriptSerializer().DeserializeObject("[" + String.Join(",", records) + "]"), out shape);
+    }
+
+    private static void CheckGroundTracker()
+    {
+        string rgb = Candidate.Replace("\"color\":\" #FAC81E \"", "\"color[]\":[250,200,30]");
+        var parsed = ParseObjects(GroundPlayer, rgb, Candidate.Replace("#FAC81E", "#fac81f"),
+            rgb.Replace("\"color[]\"", "\"color\":\"\",\"color[]\""), Candidate.Replace("0.503", "true"),
+            rgb.Replace("[250,200,30]", "[250,200,30,255]"), Candidate.Replace("0.252", "-1"));
+        Check(parsed.PlayerType == "ground_model" && parsed.Candidates.Count == 1);
+        Check(ParseObjects(Drone.Replace("aircraft", " TANK_2 ")).PlayerType == "tank_2");
+        Check(ParseObjects(Drone.Replace("aircraft", new string('a', 49))).PlayerType == null);
+        Check(ParseObjects(Drone.Replace("aircraft", "plane!")).PlayerType == null);
+        var item = parsed.Candidates[0];
+        Check(item.Count == 5 && Equals(item["type"], "ground_model") && Equals(item["color"], "#fac81e")
+              && Equals(item["icon"], "Tank") && Equals(item["x"], .252));
+        Check(Equals(ParseObjects(rgb.Replace("\"Tank\"", "null")).Candidates[0]["icon"], ""));
+        var tracker = new Telemetry.GroundTracker();
+        var map = new Dictionary<string, object> {
+            {"map_min", new double[] {-128,-512}}, {"map_max", new double[] {128,512}}
+        };
+        double[] xy;
+        var controlled = ParseObjects(GroundPlayer);
+        var flight = ParseObjects(Drone, Candidate);
+        Check(tracker.Locate(flight, map, 0, out xy) == "no_ground_anchor" && xy == null);
+        Check(tracker.Locate(controlled, map, 1, out xy) == "controlled_ground" && xy[0] == .25);
+        Check(tracker.Locate(ParseObjects(Drone), map, 1.1, out xy) == "no_candidate" && xy == null);
+        Check(tracker.Locate(ParseObjects(Drone, Candidate, Candidate), map, 1.2, out xy) == "ambiguous_candidates" && xy == null);
+        Check(tracker.Locate(flight, map, 2.5, out xy) == "confirmed_candidate" && xy[0] == .252 && xy[1] == .503);
+        Check(tracker.Locate(flight, map, 4.01, out xy) == "no_ground_anchor" && xy == null);
+        tracker.Locate(controlled, map, 10, out xy);
+        var yJump = ParseObjects(Drone, Candidate.Replace("0.252", "0.25").Replace("0.503", "0.52"));
+        Check(tracker.Locate(yJump, map, 10, out xy) == "discontinuous" && xy == null);
+        // Moving exactly ten metres at dt=0 is admissible on the x axis.
+        var xStep = ParseObjects(Drone, Candidate.Replace("0.252", "0.2890625").Replace("0.503", "0.5"));
+        Check(tracker.Locate(xStep, map, 10, out xy) == "confirmed_candidate");
+        Check(tracker.Locate(ParseObjects(Drone.Replace("aircraft", "boat")), map, 10, out xy) == "unknown_vehicle" && xy == null);
+        Check(tracker.Locate(flight, map, 10, out xy) == "no_ground_anchor");
+        tracker.Locate(controlled, map, 11, out xy);
+        Check(tracker.Locate(ParseObjects(Drone, GroundPlayer, Candidate), map, 11, out xy) == "no_player" && xy == null);
+        Check(tracker.Locate(flight, map, 11, out xy) == "no_ground_anchor");
+        tracker.Locate(controlled, map, 12, out xy);
+        Check(tracker.Locate(flight, map, 11.9, out xy) == "no_ground_anchor" && xy == null);
+    }
+
+    private static void GroundPolls(string dir)
+    {
+        using (var fixture = new Fixture())
+        using (var source = new Telemetry(dir, fixture.Port))
+        {
+            fixture.ObjectsBody = "[" + GroundPlayer + "]";
+            source.Start();
+            Wait(source, "ok", "ok", s => Equals(s["ground_vehicle_status"], "controlled_ground"));
+            // The fixture changes hud_type during the object request, between the map checks.
+            fixture.ObjectsBody = "[" + Drone + "," + Candidate + "]";
+            var sample = Wait(source, "ok", "ok", s => Equals(s["ground_vehicle_status"], "confirmed_candidate"));
+            Check(Equals(sample["player_object_type"], "aircraft") && ((double[])sample["player_xy"])[0] == .9
+                  && ((double[])sample["ground_vehicle_xy"])[0] == .252 && fixture.Images == 1);
+            string run = Path.Combine(dir, "ground-trace");
+            Directory.CreateDirectory(run);
+            using (var writer = new EventRecorder(run, "test", _ => { }))
+            {
+                writer.Mark(0, DateTime.UtcNow, new Dictionary<string, object> { { "telemetry_at_trigger", sample } });
+                writer.Frame(RecordedFrame.Encode(new byte[64 * 64 * 4], 64, 64, 64 * 4, .1, .1, sample));
+                writer.Reset("stopped");
+            }
+            string payload = File.ReadAllText(Path.Combine(run, "event-000001", "trace.json"));
+            var json = new JavaScriptSerializer();
+            var trace = json.Deserialize<Dictionary<string, object>>(payload);
+            var context = (Dictionary<string, object>)trace["context"];
+            var files = (Dictionary<string, object>)trace["files"];
+            var frame = (Dictionary<string, object>)files["after-00"];
+            foreach (Dictionary<string, object> saved in new[] {context["telemetry_at_trigger"], frame["telemetry"]})
+                Check(Equals(saved["ground_vehicle_status"], "confirmed_candidate") &&
+                      Equals(saved["player_object_type"], "aircraft") &&
+                      ((System.Collections.IList)saved["ground_vehicle_candidates"]).Count == 1);
+            fixture.ObjectsBody = "";
+            Check(Wait(source, "no_player", "ok")["ground_vehicle_xy"] == null);
+            fixture.ObjectsBody = "[" + Drone + "," + Candidate + "]";
+            Wait(source, "ok", "ok", s => Equals(s["ground_vehicle_status"], "no_ground_anchor"));
+            fixture.ObjectsBody = "[" + GroundPlayer + "]";
+            Wait(source, "ok", "ok", s => Equals(s["ground_vehicle_status"], "controlled_ground"));
+            // Invalidate the old coordinate system before accepting another aircraft frame.
+            fixture.Generation = 9;
+            fixture.ObjectsBody = "[" + Drone + "," + Candidate + "]";
+            Wait(source, "ok", "ok", s => Equals(s["ground_vehicle_status"], "no_ground_anchor")
+                 && Equals(((Dictionary<string, object>)s["map"])["map_generation"], 9));
+        }
+        Console.WriteLine("Ground/drone transition, live HUD changes, map reset, missing observations and trigger/frame serialization passed.");
+    }
 
     private static void CheckResponseTraces(Fixture fixture, Telemetry source, string dir)
     {
@@ -229,6 +328,8 @@ internal sealed class TelemetryTest
         string dir = Path.Combine(Path.GetTempPath(), "wtmd-telemetry-" + Guid.NewGuid().ToString("N"));
         try
         {
+            CheckGroundTracker();
+            GroundPolls(dir);
             CheckPooledPolling(dir);
             using (var fixture = new Fixture())
             using (var source = new Telemetry(dir, fixture.Port))

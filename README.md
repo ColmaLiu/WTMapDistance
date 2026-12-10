@@ -26,6 +26,18 @@ DXGI 只截取屏幕上可见的游戏客户区。盖在游戏上的通知、置
 
 每次点标的控制台输出也会显示当时的底图与本人位置状态。只要地图边界有效且底图下载成功，即使玩家列表暂时不可读，批次仍会保存底图。此时快照的 `status` 为 `no_player`，`player_xy` 为空，读取错误可在 `player_status` 查看。
 
+从 0.6.8 起，点标时和各帧的快照分别记录当前操控载具与可确认的地面载具。坐标均为 8111 的归一化地图坐标。
+
+| 字段 | 内容 |
+| --- | --- |
+| `player_xy`、`player_object_type` | 当前唯一本人对象的位置和类型。操控无人机时这里可为 `aircraft` 及其空中位置。 |
+| `ground_vehicle_candidates` | 本帧内颜色为 `#fac81e`、类型为 `ground_model`、图标非 `Player` 且坐标有效的候选数组，每项保存 `type`、`icon`、`color`、`x`、`y`。 |
+| `ground_vehicle_xy`、`ground_vehicle_status` | 已确认的当前地面位置与判定状态。未确认时坐标为 `null`。 |
+
+直接操控地面载具时，`controlled_ground` 表示本人位置已成为地面跟踪起点。切到空中时，只有同图上恰好一个候选可以续接跟踪。按横纵地图边界把位移分别换算成米，距上次确认相隔 `dt` 秒（0 至 1.5 秒）时，允许位移最多为 `10 + 45 × dt` 米。通过检查后，以本次候选位置写入 `confirmed_candidate` 并继续跟踪。
+
+`no_candidate` 和 `ambiguous_candidates` 分别表示零个和多个候选。`no_ground_anchor` 表示没有近期已确认位置，`discontinuous` 表示位移超限。`unknown_vehicle` 和 `no_player` 分别表示载具类型不明和未取得唯一的本人对象。遇到这两种情况、换图或地图失效时，程序会清除跟踪起点。核对地面距离请使用 `ground_vehicle_xy`。
+
 在 `trace.json` 的 `context.telemetry_at_trigger` 和 `files.<帧名>.telemetry` 中，`objects_response_bytes` 统计采集器从 `/map_obj.json` 的 HTTP 200 正文实际读到的字节数。对应的 `objects_body_kind` 取值如下。
 
 | 值 | 含义 |

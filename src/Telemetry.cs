@@ -32,6 +32,50 @@ namespace WTMapRecorder
             internal Dictionary<string, object> Payload;
         }
 
+        internal sealed class MapObjects
+        {
+            internal double[] Player;
+            internal string PlayerType;
+            internal readonly List<Dictionary<string, object>> Candidates = new List<Dictionary<string, object>>();
+        }
+
+        internal sealed class GroundTracker
+        {
+            private double[] anchor;
+            private double anchorTime;
+
+            internal void Clear() { anchor = null; }
+
+            internal string Locate(MapObjects objects, Dictionary<string, object> map, double time, out double[] xy)
+            {
+                xy = null;
+                if (objects == null || objects.Player == null) { Clear(); return "no_player"; }
+                if (objects.PlayerType == "ground_model")
+                {
+                    xy = anchor = objects.Player;
+                    anchorTime = time;
+                    return "controlled_ground";
+                }
+                if (objects.PlayerType != "aircraft") { Clear(); return "unknown_vehicle"; }
+
+                double dt = time - anchorTime;
+                if (dt < 0 || dt > 1.5) Clear();
+                if (objects.Candidates.Count == 0) return "no_candidate";
+                if (objects.Candidates.Count > 1) return "ambiguous_candidates";
+                if (anchor == null) return "no_ground_anchor";
+                var candidate = objects.Candidates[0];
+                double x = (double)candidate["x"], y = (double)candidate["y"];
+                var min = (double[])map["map_min"];
+                var max = (double[])map["map_max"];
+                double dx = (x - anchor[0]) * (max[0] - min[0]);
+                double dy = (y - anchor[1]) * (max[1] - min[1]);
+                if (Math.Sqrt(dx * dx + dy * dy) > 10 + 45 * dt) return "discontinuous";
+                xy = anchor = new double[] { x, y };
+                anchorTime = time;
+                return "confirmed_candidate";
+            }
+        }
+
         private sealed class ObjectsResponse
         {
             internal int BytesRead;
@@ -47,6 +91,7 @@ namespace WTMapRecorder
         }
 
         private readonly string mapDirectory, endpoint;
+        private readonly GroundTracker ground = new GroundTracker();
         private const double ObjectPeriod = 1.0 / 8;
         private readonly string connectionGroup = Guid.NewGuid().ToString("N");
         private ServicePoint servicePoint;
@@ -78,7 +123,10 @@ namespace WTMapRecorder
 
         private static Dictionary<string, object> Status(string code)
         {
-            return new Dictionary<string, object> { { "status", code } };
+            return new Dictionary<string, object> {
+                { "status", code }, { "player_object_type", null }, { "ground_vehicle_candidates", new object[0] },
+                { "ground_vehicle_xy", null }, { "ground_vehicle_status", "no_player" }
+            };
         }
 
         public void Start()
@@ -159,25 +207,33 @@ namespace WTMapRecorder
                 // The preceding poll's final check can bracket this object
                 // request too. A mismatch discards the sample and the cache.
                 info = confirmedMap ?? MapInfo();
-                string key = json.Serialize(info);
+                string key = MapKey(info);
                 double begin = Now();
                 if (lastObjectStart > 0) intervalMs = Math.Round((begin - lastObjectStart) * 1000, 1);
                 lastObjectStart = begin;
-                double[] player = null;
+                MapObjects entries = null;
                 string playerError = null, objectsShape = null;
-                try { player = ReadPlayer(GetJson("/map_obj.json", objects), out objectsShape); }
+                try { entries = ReadObjects(GetJson("/map_obj.json", objects), out objectsShape); }
                 catch (Unavailable ex) { playerError = ex.Message; }
                 double end = Now();
                 // Keep the map usable when player data is missing, but never
                 // attach either endpoint's response across a map transition.
                 var after = MapInfo();
-                if (json.Serialize(after) != key) throw new Unavailable("map_changed");
+                if (MapKey(after) != key) throw new Unavailable("map_changed");
                 if (key != geometryKey) ResetMap(key);
                 confirmedMap = after;
                 observed = (begin + end) / 2;
-                sample = Status(player == null ? "no_player" : "ok");
-                sample["map"] = info;
-                sample["player_xy"] = player;
+                sample = Status(entries == null || entries.Player == null ? "no_player" : "ok");
+                sample["map"] = after;
+                sample["player_xy"] = entries == null ? null : entries.Player;
+                if (entries != null)
+                {
+                    sample["player_object_type"] = entries.PlayerType;
+                    sample["ground_vehicle_candidates"] = entries.Candidates;
+                }
+                double[] groundXY;
+                sample["ground_vehicle_status"] = ground.Locate(entries, after, observed, out groundXY);
+                sample["ground_vehicle_xy"] = groundXY;
                 if (playerError != null) sample["player_status"] = playerError;
                 if (objectsShape != null) sample["objects_shape"] = objectsShape;
                 sample["request_ms"] = Math.Round((end - begin) * 1000);
@@ -226,6 +282,7 @@ namespace WTMapRecorder
 
         private void ResetMap(string key)
         {
+            ground.Clear();
             confirmedMap = null;
             geometryKey = key;
             imageHash = null;
@@ -353,7 +410,26 @@ namespace WTMapRecorder
             return result;
         }
 
-        private static double[] ReadPlayer(object data, out string objectsShape)
+        private string MapKey(Dictionary<string, object> info)
+        {
+            // Switching from a tank to an aircraft can change only the HUD.
+            var mapping = new Dictionary<string, object>(info);
+            mapping.Remove("hud_type");
+            return json.Serialize(mapping);
+        }
+
+        private static bool GroundColor(Dictionary<string, object> item)
+        {
+            object raw = Field(item, "color");
+            if (raw != null)
+                return string.Equals((raw as string ?? "").Trim(), "#fac81e", StringComparison.OrdinalIgnoreCase);
+            var rgb = Field(item, "color[]") as IList;
+            double r, g, b;
+            return rgb != null && rgb.Count == 3 && Number(rgb[0], out r) && r == 250 &&
+                   Number(rgb[1], out g) && g == 200 && Number(rgb[2], out b) && b == 30;
+        }
+
+        internal static MapObjects ReadObjects(object data, out string objectsShape)
         {
             objectsShape = null;
             var list = data as IList;
@@ -367,17 +443,37 @@ namespace WTMapRecorder
                 if (list == null) throw new Unavailable("bad_objects");
                 objectsShape = "object.objects";
             }
-            Dictionary<string, object> player = null;
+            var result = new MapObjects();
+            int players = 0;
             foreach (object entry in list)
             {
                 var item = entry as Dictionary<string, object>;
-                if (item == null || !string.Equals(Field(item, "icon") as string, "Player", StringComparison.OrdinalIgnoreCase)) continue;
-                if (player != null) return null;
-                player = item;
+                if (item == null) continue;
+                string icon = (Field(item, "icon") as string ?? "").Trim();
+                string type = (Field(item, "type") as string ?? "").Trim().ToLowerInvariant();
+                double x = 0, y = 0;
+                bool valid = Number(Field(item, "x"), out x) && x >= 0 && x <= 1 &&
+                             Number(Field(item, "y"), out y) && y >= 0 && y <= 1;
+                if (string.Equals(icon, "Player", StringComparison.OrdinalIgnoreCase))
+                {
+                    players++;
+                    if (valid && players == 1)
+                    {
+                        result.Player = new double[] { x, y };
+                        if (type.Length > 0 && type.Length <= 48 &&
+                            System.Text.RegularExpressions.Regex.IsMatch(type, @"\A[a-z0-9_]+\z"))
+                            result.PlayerType = type;
+                    }
+                }
+                else if (valid && type == "ground_model" && GroundColor(item))
+                {
+                    result.Candidates.Add(new Dictionary<string, object> {
+                        { "type", type }, { "icon", icon }, { "color", "#fac81e" }, { "x", x }, { "y", y }
+                    });
+                }
             }
-            double x, y;
-            return player != null && Number(Field(player, "x"), out x) && Number(Field(player, "y"), out y)
-                && x >= 0 && x <= 1 && y >= 0 && y <= 1 ? new double[] { x, y } : null;
+            if (players != 1) { result.Player = null; result.PlayerType = null; }
+            return result;
         }
 
         private void UpdateImage(Dictionary<string, object> info)
@@ -387,7 +483,14 @@ namespace WTMapRecorder
                 object generation = Field(info, "map_generation");
                 string path = generation == null ? "/map.img" : "/map.img?gen=" + generation;
                 byte[] data = Get(path, 4 * 1024 * 1024);
-                if (json.Serialize(MapInfo()) != geometryKey) throw new Unavailable("map_changed");
+                Dictionary<string, object> verified;
+                try { verified = MapInfo(); }
+                catch (Unavailable) { ResetMap(null); throw; }
+                if (MapKey(verified) != geometryKey)
+                {
+                    ResetMap(null);
+                    throw new Unavailable("map_changed");
+                }
                 byte[] png = EncodeMap(data);
                 string hash;
                 using (var sha = SHA256.Create())
