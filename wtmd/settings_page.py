@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFormLayout, QFrame, QHBoxLayout,
-    QKeySequenceEdit, QLabel, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QFormLayout, QFrame, QHBoxLayout,
+    QKeySequenceEdit, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from .hotkey import hotkey_to_qt_sequence, qt_sequence_to_hotkey
@@ -56,9 +56,9 @@ class SettingsPage(QWidget):
         self.capture_method.setToolTip("前台游戏画面只截取屏幕上可见的游戏区域。游戏被其他窗口遮挡时可使用窗口捕获。")
         self.debug_enabled = QCheckBox("记录点标和地图测试")
         self.debug_enabled.setToolTip("每次点标或地图测试都保存调试记录。测距成功时也能核对选中的黄标。")
-        self.screen_index = QSpinBox()
-        self.screen_index.setRange(0, 8)
-        self.screen_index.setToolTip("游戏内距离提示显示在哪个屏幕上。显示器从 0 开始编号。")
+        self.screen_index = QComboBox()
+        self.screen_index.setAccessibleName("提示显示器")
+        self.screen_index.setToolTip("选择游戏内距离提示出现的显示器。")
         basic.addRow("小队标记键", self.hotkey_edit)
         basic.addRow("截图方式", self.capture_method)
         basic.addRow("热键范围", self.restrict_game)
@@ -95,13 +95,52 @@ class SettingsPage(QWidget):
         self.capture_method.currentIndexChanged.connect(self._edited)
         self.restrict_game.toggled.connect(self._edited)
         self.debug_enabled.toggled.connect(self._edited)
-        self.screen_index.valueChanged.connect(self._edited)
+        self._loading = True
+        self._screen_preference = 0
+        self._screen_name = None
+        self._refresh_screens()
+        app = QApplication.instance()
+        app.screenAdded.connect(self._refresh_screens)
+        app.screenRemoved.connect(self._refresh_screens)
+        app.primaryScreenChanged.connect(self._refresh_screens)
+        self.screen_index.currentIndexChanged.connect(self._choose_screen)
+        self.screen_index.activated.connect(self._choose_screen)
         self.apply_config(AppConfig())
+
+    def _refresh_screens(self) -> None:
+        screens = QApplication.screens()
+        primary = QApplication.primaryScreen()
+        with QSignalBlocker(self.screen_index):
+            self.screen_index.clear()
+            for i, screen in enumerate(screens):
+                name = screen.name()
+                label = name.removeprefix("\\\\.\\") or f"显示器 {i + 1}"
+                if screen == primary:
+                    label += "（主显示器）"
+                self.screen_index.addItem(label, name)
+            self._select_preferred_screen()
+            self.screen_index.setEnabled(len(screens) > 1)
+        self._edited()
+
+    def _select_preferred_screen(self) -> None:
+        index = (self.screen_index.findData(self._screen_name) if self._screen_name is not None
+                 else self._screen_preference)
+        if 0 <= index < self.screen_index.count():
+            self._screen_preference = index
+            self._screen_name = self.screen_index.itemData(index)
+        else:
+            index = 0
+        self.screen_index.setCurrentIndex(index)
+
+    def _choose_screen(self, index: int) -> None:
+        self._screen_preference = index
+        self._screen_name = self.screen_index.itemData(index)
+        self._edited()
 
     def _form_values(self) -> dict:
         return {
             "hotkey": self.hotkey_edit.keySequence().toString(QKeySequence.SequenceFormat.PortableText),
-            "screen_index": self.screen_index.value(),
+            "screen_index": self._screen_preference,
             "restrict_to_game": self.restrict_game.isChecked(),
             "debug_enabled": self.debug_enabled.isChecked(),
             "capture_method": self.capture_method.currentData(),
@@ -110,8 +149,12 @@ class SettingsPage(QWidget):
     def apply_config(self, config: AppConfig) -> None:
         self._loading = True
         try:
-            self.screen_index.setValue(config.screen_index)
-            self._base = replace(config, screen_index=self.screen_index.value())
+            if config.screen_index != self._screen_preference:
+                self._screen_preference = config.screen_index
+                self._screen_name = None
+            with QSignalBlocker(self.screen_index):
+                self._select_preferred_screen()
+            self._base = config
             self.hotkey_edit.setKeySequence(QKeySequence(hotkey_to_qt_sequence(config.hotkey)))
             self.restrict_game.setChecked(config.restrict_to_game)
             self.capture_method.setCurrentIndex(self.capture_method.findData(config.capture_method))
@@ -121,10 +164,12 @@ class SettingsPage(QWidget):
         finally:
             self._loading = False
 
-    def current_config(self) -> AppConfig:
+    def current_config(self, *, connected_screen: bool = False) -> AppConfig:
         changed = {key: value for key, value in self._form_values().items() if value != self._saved_form[key]}
         if "hotkey" in changed:
             changed["hotkey"] = qt_sequence_to_hotkey(changed["hotkey"])
+        if connected_screen:
+            changed["screen_index"] = max(0, self.screen_index.currentIndex())
         return replace(self._base, **changed)
 
     def _open_debug_dir(self) -> None:

@@ -104,7 +104,8 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(13, 10, 13, 10)
         layout.setSpacing(8)
         map_header = QHBoxLayout()
-        map_header.addWidget(heading("小地图"))
+        self.map_heading = heading("小地图")
+        map_header.addWidget(self.map_heading)
         map_header.addStretch()
         test_button = QPushButton("测试当前地图")
         test_button.clicked.connect(self.testRequested)
@@ -145,14 +146,6 @@ class MainWindow(QMainWindow):
         self.detection_status.setTextFormat(Qt.TextFormat.PlainText)
         self.detection_status.setWordWrap(True)
         result.addWidget(self.detection_status)
-        result.addSpacing(7)
-        divider = QFrame()
-        divider.setObjectName("divider")
-        divider.setFixedHeight(1)
-        result.addWidget(divider)
-        self.region_status = self._source_row(result, "小地图定位")
-        self.player_status = self._source_row(result, "本人位置来源")
-        self.scale_status = self._source_row(result, "地图尺度来源")
         result.addStretch(1)
         self.overlay_hint = QLabel()
         self.overlay_hint.setObjectName("fieldCaption")
@@ -178,21 +171,8 @@ class MainWindow(QMainWindow):
         scroll.setWidget(page)
         return scroll
 
-    @staticmethod
-    def _source_row(layout: QVBoxLayout, title: str) -> QLabel:
-        layout.addSpacing(5)
-        label = QLabel(title)
-        label.setObjectName("fieldCaption")
-        layout.addWidget(label)
-        value = QLabel("—")
-        value.setAccessibleName(title)
-        value.setWordWrap(True)
-        value.setObjectName("fieldValue")
-        layout.addWidget(value)
-        return value
-
     def current_config(self) -> AppConfig:
-        return self.settings.current_config()
+        return self.settings.current_config(connected_screen=True)
 
     def apply_config(self, config: AppConfig) -> None:
         self.settings.apply_config(config)
@@ -227,8 +207,7 @@ class MainWindow(QMainWindow):
     def begin_measurement(self, status: str) -> None:
         self.distance_value.setText("—")
         self.distance_unit.clear()
-        for value in (self.region_status, self.player_status, self.scale_status):
-            value.setText("—")
+        self.map_heading.setText("小地图")
         self.preview.clear_frame()
         self.legend.hide()
         self.set_detection_status(status)

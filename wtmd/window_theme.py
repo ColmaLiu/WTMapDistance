@@ -81,7 +81,6 @@ QTabBar::tab:focus { background: #323a3f; }
 QFrame#mapPanel, QFrame#resultPanel, QFrame#settingsSection {
     background: #242a30; border: 1px solid #3c444b; border-radius: 7px;
 }
-QFrame#divider { background: #3e464c; }
 QLabel#sectionTitle { font-size: 15px; font-weight: 600; color: #e6e9eb; }
 QLabel#distanceValue {
     font-family: "Segoe UI", sans-serif; font-size: 52px; font-weight: 600; color: #f4ca65;
@@ -91,7 +90,6 @@ QLabel#mapLegend, QLabel#sectionHint, QLabel#readingState, QLabel#fieldCaption {
     color: #b2bbc1;
 }
 QLabel#fieldCaption, QLabel#mapLegend { font-size: 12px; }
-QLabel#fieldValue { color: #edf1f2; font-size: 14px; }
 QLabel#readingState[state=error], QLabel#settingsFeedback[state=error] { color: #ffc39c; }
 QLabel#settingsFeedback[state=dirty] { color: #f4ca65; }
 QLabel#settingsFeedback[state=success] { color: #a1e4cd; }
@@ -101,7 +99,7 @@ QPushButton {
 }
 QPushButton:hover { background: #3b4349; border-color: #7b8892; }
 QPushButton:pressed { background: #252b30; }
-QPushButton:focus, QSpinBox:focus, QDoubleSpinBox:focus, QKeySequenceEdit:focus, QComboBox:focus {
+QPushButton:focus, QKeySequenceEdit:focus, QComboBox:focus {
     border-color: #f4ca65;
 }
 QPushButton#saveSettings { color: #24211b; background: #f4ca65; border-color: #f4ca65; font-weight: 600; }
@@ -109,11 +107,11 @@ QPushButton#saveSettings:hover { background: #f8d789; }
 QPushButton:disabled { color: #939ba0; border-color: #3e474d; background: #292f34; }
 QCheckBox { spacing: 8px; color: #edf1f2; }
 QCheckBox:disabled { color: #939ba0; }
-QSpinBox, QDoubleSpinBox, QKeySequenceEdit, QComboBox {
+QKeySequenceEdit, QComboBox {
     background: #191e22; color: #edf1f2; border: 1px solid #59636b; border-radius: 4px;
     padding: 3px 6px; min-height: 21px;
 }
-QSpinBox:disabled, QDoubleSpinBox:disabled { color: #96a0a7; background: #292e33; border-color: #424a51; }
+QComboBox:disabled { color: #b2bbc1; background: #242a30; border-color: #424a51; }
 QPlainTextEdit#eventLog { background: #171c20; color: #d4dbdf; border: 1px solid #3c444b; padding: 9px; }
 QScrollArea#settingsScroll { border: 0; }
 QFrame#settingsFooter { background: #1c2126; }

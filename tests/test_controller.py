@@ -54,9 +54,8 @@ def test_drone_mark_without_confirmed_ground_position_shows_reason(controller, m
     controller.window.begin_measurement("等待黄标出现")
     result = controller._calculate(frame, MarkerCandidate(25, 50, 15, 15, 180, 4), snap, frame)
     assert result is None and controller.window.distance_value.text() == "—"
-    assert "切回地面载具" in controller.window.player_status.text()
+    assert "切回地面载具" in controller.window.detection_status.text()
     assert messages == [controller.window.detection_status.text()]
-    assert messages[0] == controller.window.player_status.text()
 
 
 def test_listener_failure_clears_last_distance_and_retry_restores_instructions(controller, monkeypatch):
@@ -80,16 +79,25 @@ def test_settings_show_save_outcomes_in_place(controller, monkeypatch):
     page = controller.window.settings
     saved = []
     monkeypatch.setattr(controller.store, "save", saved.append, raising=False)
-    page.screen_index.setValue(2)
+    displays = [SimpleNamespace(name=lambda i=i: str(i)) for i in range(3)]
+    monkeypatch.setattr(QApplication, "screens", lambda: displays)
+    page._refresh_screens()
+    page.screen_index.setCurrentIndex(2)
     page.save_button.click()
     assert saved == [controller.config] and controller.config.screen_index == 2
     assert page.feedback_label.property("state") == "success"
+    shown = []
+    monkeypatch.setattr(controller.overlay, "show_message", lambda text, index, *_: shown.append(index))
+    monkeypatch.setattr(controller.overlay_editor, "begin_edit", lambda text, index, *_: shown.append(index))
+    controller._show_overlay_message("480 m", 1000)
+    controller.preview_overlay()
+    assert shown == [2, 2]
 
     def disk_error(_):
         raise OSError("只读")
 
     monkeypatch.setattr(controller.store, "save", disk_error)
-    page.screen_index.setValue(1)
+    page.screen_index.setCurrentIndex(1)
     page.save_button.click()
     assert controller.config.screen_index == 2 and "只读" in page.feedback_label.text()
     assert page.feedback_label.property("state") == "error"
@@ -165,7 +173,6 @@ def test_selected_frame_keeps_its_capture_time_map_and_player(controller, monkey
     until_idle(controller)
     assert len(results) == 1 and results[0].distance_m == 100
     assert controller._baseline.sample.end == 10.35
-    assert "全画面自动定位" in controller.window.region_status.text()
 
 
 def test_locates_each_full_frame_and_skips_moved_or_zoomed_map():
@@ -208,7 +215,9 @@ def test_preview_while_game_in_background_uses_last_game_frame(controller, monke
     controller.test_current_map()
     until_idle(controller)
     assert [image.shape for image in shown] == [(24, 30, 3)]
-    assert "秒前" in controller.window.region_status.text()
+    assert "秒前" in controller.window.map_heading.text()
+    controller.window.begin_measurement("等待黄标出现")
+    assert controller.window.map_heading.text() == "小地图"
 
 
 def test_missing_map_reports_the_frame_telemetry_failure():

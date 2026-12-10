@@ -1,5 +1,6 @@
 from dataclasses import replace
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,7 +24,16 @@ def page():
     app.processEvents()
 
 
-def test_existing_settings_round_trip_through_one_field_edit(page):
+@pytest.fixture
+def screens(page, monkeypatch):
+    displays = [SimpleNamespace(name=lambda i=i: rf"\\.\DISPLAY{i}") for i in (1, 2, 3)]
+    monkeypatch.setattr(QApplication, "screens", lambda: displays)
+    monkeypatch.setattr(QApplication, "primaryScreen", lambda: displays[0])
+    page._refresh_screens()
+    return displays
+
+
+def test_existing_settings_round_trip_through_one_field_edit(page, screens):
     config = AppConfig(
         hotkey="<alt>+<f10>", screen_index=2,
         debug_enabled=True, capture_method="wgc", restrict_to_game=False,
@@ -32,9 +42,59 @@ def test_existing_settings_round_trip_through_one_field_edit(page):
     page.apply_config(config)
     assert page.current_config() == config
     assert page.feedback_label.property("state") == "idle"
-    page.screen_index.setValue(1)
+    page.screen_index.setCurrentIndex(1)
     assert page.current_config() == replace(config, screen_index=1)
     assert page.feedback_label.text() == "尚未保存"
+
+
+def test_mouse_selection_uses_connected_screen_and_refreshes_after_unplug(page, screens):
+    apply_window_theme(page)
+    page.resize(640, 480)
+    page.show()
+    assert QTest.qWaitForWindowExposed(page)
+    selector = page.screen_index
+    assert [selector.itemText(i) for i in range(selector.count())] == [
+        "DISPLAY1（主显示器）", "DISPLAY2", "DISPLAY3",
+    ]
+    QTest.mouseClick(selector, Qt.MouseButton.LeftButton,
+                     pos=QPoint(selector.width() - 8, selector.height() // 2))
+    view = selector.view()
+    assert QTest.qWaitForWindowExposed(view.window())
+    QTest.qWait(QApplication.doubleClickInterval())
+    option = view.model().index(2, 0)
+    view.scrollTo(option)
+    point = view.visualRect(option).center()
+    assert view.viewport().rect().contains(point) and view.indexAt(point) == option
+    QTest.mouseMove(view.viewport(), point)
+    QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=point)
+    assert page.current_config().screen_index == 2
+    del screens[1]
+    page._refresh_screens()
+    assert selector.currentText() == "DISPLAY3" and page.current_config().screen_index == 1
+    selected_screen = screens.pop()
+    page._refresh_screens()
+    assert selector.count() == 1 and not selector.isEnabled()
+    assert page.current_config(connected_screen=True).screen_index == 0
+    assert page.current_config().screen_index == 1
+    screens.append(selected_screen)
+    page._refresh_screens()
+    assert selector.currentText() == "DISPLAY3" and page.current_config(connected_screen=True).screen_index == 1
+
+
+def test_disconnected_saved_screen_survives_unrelated_save(page, screens):
+    external = screens.pop()
+    page._refresh_screens()
+    page.apply_config(AppConfig(screen_index=2))
+    page.debug_enabled.setChecked(True)
+    saved = []
+    page.saveRequested.connect(saved.append)
+    page.save_button.click()
+    assert saved[0].screen_index == 2 and saved[0].debug_enabled
+    assert page.current_config(connected_screen=True).screen_index == 0
+    page.set_feedback("设置已保存")
+    screens.append(external)
+    page._refresh_screens()
+    assert page.screen_index.currentText() == "DISPLAY3"
 
 
 def test_key_capture_and_save_emit_edit_without_assuming_success(page):

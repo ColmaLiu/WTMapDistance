@@ -390,13 +390,11 @@ class ApplicationController(QObject):
                             for delay, frame in self._post_frames.items()
                         },
                     )
-                self.window.region_status.setText("定位失败")
                 self._fail(str(exc), stage="minimap_location")
                 return
             if self._event_config.game_only and not is_war_thunder_foreground():
                 self._cancel_capture("游戏已切到后台")
                 return
-            self.window.region_status.setText(region.source)
             self._debug_event("minimap_location", source=region.source, rect=region.rect,
                               retained_delays=list(post))
             self._persist_debug_frames(baseline.rgb, post)
@@ -475,12 +473,9 @@ class ApplicationController(QObject):
     ) -> DistanceResult | None:
         measurement = measure_marker(frame, marker, telemetry=telemetry, map_rgb=map_rgb,
                                      registration_cache=self._registrar)
-        scale = measurement["scale"]
         player_message = measurement.get("player_message") or "8111 地面载具位置不可用"
-        self.window.player_status.setText(measurement.get("player_source") or player_message)
-        self.window.scale_status.setText(scale["source"] or "未能确定地图尺度")
         if self._debug_session:
-            self._debug_event("scale_measurements", **scale)
+            self._debug_event("scale_measurements", **measurement["scale"])
             self._debug_event("measurement", **measurement)
         if measurement["player_xy"] is None:
             self._fail(player_message, stage="player_resolution")
@@ -727,7 +722,10 @@ class ApplicationController(QObject):
             self._debug_session = None
             return
         self._debug_input("preview", frame)
-        self._debug_event("preview_frame", cached=cached, age_ms=round(1000 * (monotonic() - frame.sample.end), 2))
+        age = max(0, monotonic() - frame.sample.end)
+        if cached:
+            self.window.map_heading.setText(f"小地图 · {age:.1f} 秒前的画面")
+        self._debug_event("preview_frame", cached=cached, age_ms=round(1000 * age, 2))
         self._debug_evidence()
         self._busy = True
         future = self._worker.submit(locate_frame, self._locator, frame)
@@ -739,7 +737,6 @@ class ApplicationController(QObject):
         try:
             self._analyze_preview(future.result(), frame)
         except MapLocationError as exc:
-            self.window.region_status.setText("定位失败")
             self._fail(str(exc), stage="minimap_location")
         except Exception as exc:
             self._debug_event("unhandled_exception", traceback=traceback.format_exc())
@@ -748,8 +745,6 @@ class ApplicationController(QObject):
             self._debug_session = None
 
     def _analyze_preview(self, region, frame: LiveFrame) -> None:
-        age = max(0, monotonic() - frame.sample.end)
-        self.window.region_status.setText(f"{region.source} · {age:.1f} 秒前的画面")
         sample = crop(frame, region)
         self.window.show_preview(sample.rgb)
         candidates = detect_marker_candidates(sample.rgb)
