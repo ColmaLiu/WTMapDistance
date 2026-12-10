@@ -38,10 +38,11 @@ cd WTMapDistance
 conda env create -f environment.yml
 conda activate wt-map-distance
 .\dxgi\build.cmd
+.\map_http\build.cmd
 python app.py
 ```
 
-从源码运行或打包前，需要先构建 DXGI 截图组件。可在 已加载 Visual Studio x64 C++ 工具链的命令行运行 `dxgi\build.cmd`，也可将 Zig 加入 PATH 后运行同一脚本。发布包已内置该组件。
+从源码运行或打包前，先构建截图和 8111 读取组件。`dxgi\build.cmd` 使用 Visual Studio x64 C++ 工具链或 PATH 中的 Zig。`map_http\build.cmd` 使用系统 .NET Framework 4.x 的 C# 编译器。发布包内置两个组件，启动监听时会自动运行 8111 读取进程。
 
 ## 使用方法
 
@@ -105,6 +106,7 @@ python -s -m pytest -q tests
 
 ```powershell
 .\dxgi\build.cmd
+.\map_http\build.cmd
 $env:WTMD_BUILD_LAYOUT = 'compact'
 python -s -m PyInstaller --noconfirm --clean WTMapDistance.spec
 python -s scripts/package_portable.py
@@ -128,6 +130,7 @@ $env:WTMD_CV_RUNTIME = (Resolve-Path build/cv-runtime).Path
 $env:PYTHONPATH = $env:WTMD_CV_RUNTIME
 python -c "import cv2, os; from pathlib import Path; assert Path(cv2.__file__).resolve() == Path(os.environ['WTMD_CV_RUNTIME'], 'cv2.pyd')"
 .\dxgi\build.cmd
+.\map_http\build.cmd
 python -s -m pytest -q tests
 ```
 

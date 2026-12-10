@@ -20,6 +20,7 @@ dist/
 wtmd/wtmd_dxgi.dll
 wtmd/wtmd_dxgi.lib
 wtmd/wtmd_dxgi.pdb
+wtmd/wtmd_map_http.exe
 debug/
 recordings/
 recordings*.zip

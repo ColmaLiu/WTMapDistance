@@ -60,6 +60,36 @@ def test_map_pose_and_scale_follow_the_registered_axes(monkeypatch, map_sample):
     assert result["distance_m"] == pytest.approx(100)
 
 
+@pytest.mark.parametrize("sample,reason,message", [
+    ({"status": "connection_error", "age_ms": 118}, "connection_error", "8111 接口连接失败"),
+    ({"status": "no_player", "player_status": "connection_error", "request_ms": 0},
+     "connection_error", "对象接口连接失败"),
+    ({"status": "timeout", "request_diagnostics": {"endpoint": "/map_info.json"}},
+     "timeout", "地图信息接口请求超时"),
+    ({"status": "no_player", "player_status": "empty_body"}, "empty_body", "空响应"),
+    ({"status": "no_player", "player_status": "whitespace_body"}, "whitespace_body", "空白字符"),
+    ({"status": "no_player", "player_status": "json_null"}, "json_null", "JSON null"),
+    ({"status": "no_player", "player_status": "bad_json"}, "bad_json", "解析为 JSON"),
+    ({"status": "no_active_map"}, "no_active_map", "活动地图"),
+    ({"status": "transport_unavailable"}, "transport_unavailable", "本地读取组件不可用"),
+    ({"status": "no_player"}, "no_player", "唯一本人坐标"),
+])
+def test_telemetry_failure_is_distinct_from_an_empty_player_list(sample, reason, message):
+    marker = MarkerCandidate(50, 60, 20, 20, 200, 4)
+    result = m.measure_marker(frame, marker, AppConfig(), telemetry=sample)
+    assert result["player_status"] == reason and message in result["player_message"]
+    assert result["player_xy"] is None and result["distance_m"] is None
+
+
+def test_valid_position_without_basemap_explains_image_failure(map_sample):
+    marker = MarkerCandidate(50, 60, 20, 20, 200, 4)
+    map_sample["map_image_status"] = "timeout"
+    result = m.measure_marker(frame, marker, AppConfig(), telemetry=map_sample)
+    assert result["player_status"] == "map_image_unavailable"
+    assert "底图接口请求超时" in result["player_message"]
+    assert result["player_xy"] is None and result["distance_m"] is None
+
+
 def test_older_pose_is_unavailable_even_with_manual_scale(monkeypatch, map_sample):
     fit = MapRegistration((20, 10), (100, 200), 24, 0.25)
     monkeypatch.setattr(m.MapRegistrar, "register", lambda *args: fit)

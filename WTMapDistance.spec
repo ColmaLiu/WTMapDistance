@@ -11,6 +11,9 @@ project = Path(SPECPATH)
 dll = project / "wtmd" / "wtmd_dxgi.dll"
 if not dll.is_file():
     raise SystemExit("Build the DXGI capture DLL first (dxgi/build.cmd).")
+map_http = project / "wtmd" / "wtmd_map_http.exe"
+if not map_http.is_file():
+    raise SystemExit("Build the 8111 HTTP reader first (map_http/build.cmd).")
 layout = os.environ.get("WTMD_BUILD_LAYOUT", "file")
 if layout not in {"file", "directory", "compact"}:
     raise SystemExit("WTMD_BUILD_LAYOUT must be file, directory or compact.")
@@ -60,7 +63,8 @@ binaries = [(str(dll), "wtmd")]
 qt_dir = Path(find_spec("PySide6").origin).parent
 for name in ("concrt140.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
     binaries.append((str((qt_dir / name).resolve(strict=True)), "."))
-datas = []
+# The HTTP reader runs in its own process using the system .NET Framework.
+datas = [(str(map_http), "wtmd")]
 # PySide6 probes QtNetwork only for its optional openssl/ directory. All 8111
 # requests use plain loopback HTTP. Map identities use hashlib.sha256, which
 # CPython also provides directly. Let the PE dependency scan retain any DLL

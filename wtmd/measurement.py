@@ -93,17 +93,64 @@ def _registered_geometry(image, telemetry, map_rgb, registrar):
     return (fit, fit.meters_per_pixel(span)) if fit else (None, None)
 
 
+_REQUEST_PROBLEMS = {
+    "connection_error": "连接失败",
+    "timeout": "请求超时",
+    "http_error": "返回 HTTP 错误",
+    "incomplete": "响应未接收完整",
+    "oversized": "响应超过大小限制",
+    "empty_body": "返回了空响应",
+    "whitespace_body": "仅返回空白字符",
+    "json_null": "返回了 JSON null",
+    "bad_json": "返回的数据无法解析为 JSON",
+    "bad_objects": "返回的对象列表格式异常",
+}
+_SAMPLE_PROBLEMS = {
+    "transport_unavailable": "8111 本地读取组件不可用",
+    "pending": "正在等待 8111 地图数据",
+    "no_active_map": "8111 尚未报告活动地图",
+    "map_changed": "8111 地图已切换，正在等待当前地图的坐标",
+    "invalid_geometry": "8111 返回的地图边界无效",
+    "objects_unavailable": "8111 对象列表当前不可用",
+}
+
+
 def _project_player(telemetry, fit):
     """Return the frame-matched Player position or the reason it cannot be projected."""
-    normalized = _pair(telemetry.get("player_xy"))
-    if telemetry.get("status") == "stale":
+    status = telemetry.get("status")
+    problem = telemetry.get("player_status") if status == "no_player" else status
+    if isinstance(problem, str) and problem in _REQUEST_PROBLEMS:
+        details = telemetry.get("request_diagnostics")
+        endpoint = details.get("endpoint") if isinstance(details, dict) else None
+        if endpoint == "/map_obj.json" or status == "no_player":
+            source = "8111 对象接口"
+        elif endpoint == "/map_info.json":
+            source = "8111 地图信息接口"
+        else:
+            source = "8111 接口"
+        return None, problem, f"{source}{_REQUEST_PROBLEMS[problem]}"
+    if status == "stale":
         return None, "stale_player", "8111 本人坐标已过期"
-    if telemetry.get("status") != "ok" or normalized is None or not all(0 <= v <= 1 for v in normalized):
-        return None, "no_player", "8111 未提供有效的本人坐标"
+    if isinstance(problem, str) and problem in _SAMPLE_PROBLEMS:
+        return None, problem, _SAMPLE_PROBLEMS[problem]
+    if status == "no_player":
+        if problem:
+            return None, "objects_unavailable", "8111 对象接口请求失败"
+        return None, "no_player", "8111 对象列表中没有可用的唯一本人坐标"
+    if status != "ok":
+        return None, "telemetry_unavailable", "当前帧缺少可用的 8111 数据"
+    normalized = _pair(telemetry.get("player_xy"))
+    if normalized is None or not all(0 <= v <= 1 for v in normalized):
+        return None, "invalid_player", "8111 返回的本人坐标无效"
     age = telemetry.get("age_ms")
     if type(age) not in (float, int) or not 0 <= age <= 650:
         return None, "stale_player", "8111 本人坐标已过期"
     if fit is None:
+        image_status = telemetry.get("map_image_status")
+        if isinstance(image_status, str) and image_status in _REQUEST_PROBLEMS:
+            return None, "map_image_unavailable", f"已取得 8111 本人坐标，底图接口{_REQUEST_PROBLEMS[image_status]}"
+        if image_status == "pending":
+            return None, "map_image_pending", "已取得 8111 本人坐标，正在等待底图"
         return None, "map_unregistered", "无法将 8111 本人坐标对齐到当前小地图"
     return fit.project(normalized), None, None
 

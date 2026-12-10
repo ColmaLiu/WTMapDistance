@@ -58,7 +58,7 @@ class TestGameMap(unittest.TestCase):
                     return HTTPConnection(*server.server_address, timeout=timeout)
 
                 with patch.object(gm, "HTTPConnection", connect):
-                    sampler = gm.GameMapSampler(Path(root))
+                    sampler = gm.GameMapSampler(Path(root), transport=gm._PythonMapTransport())
                     # Windows Python may quantize monotonic time to 15.6 ms.
                     before = time.monotonic() - 0.05
                     self.assertEqual(sampler.snapshot(before), {"status": "pending"})
@@ -86,8 +86,8 @@ class TestGameMap(unittest.TestCase):
                     routes["/map_obj.json"] = b"[]"
                     sampler._poll()
                     self.assertEqual(sampler.snapshot(time.monotonic())["status"], "no_player")
-                    for payload, reason in [(b"", "empty_body"), (b" ", "bad_json"),
-                                            (b"null", "bad_objects"),
+                    for payload, reason in [(b"", "empty_body"), (b" ", "whitespace_body"),
+                                            (b"null", "json_null"),
                                             (b'{"valid":false}', "objects_unavailable")]:
                         routes["/map_obj.json"] = payload
                         sampler._poll()
@@ -96,6 +96,11 @@ class TestGameMap(unittest.TestCase):
                         self.assertIsNone(missing["player_xy"])
                         self.assertIsNone(missing["player_object_type"])
                         self.assertEqual(missing["player_status"], reason)
+                        request = missing["request_diagnostics"]
+                        self.assertEqual(request["endpoint"], "/map_obj.json")
+                        self.assertEqual(request["http_status"], 200)
+                        self.assertEqual(request["declared_bytes"], len(payload))
+                        self.assertEqual(request["received_bytes"], len(payload))
                         self.assertEqual(missing["map_image_sha256"], digest)
                         self.assertIsNotNone(sampler.map_image(missing))
                     self.assertEqual(visits.count("/map.img?gen=1"), 1)
@@ -182,7 +187,7 @@ class TestGameMap(unittest.TestCase):
 
     def test_stale_keep_alive_socket_reconnects_on_get(self):
         with patch.object(gm, "HTTPConnection") as factory:
-            client = gm._LocalMapClient()
+            client = gm._PythonMapTransport()
             connection = factory.return_value
             response = MagicMock(status=200, length=0)
             response.read1.return_value = b""
@@ -221,7 +226,7 @@ class TestGameMap(unittest.TestCase):
                 resp = conn.return_value.getresponse.return_value
                 resp.status, resp.length = status, size
                 with self.assertRaisesRegex(gm._Unavailable, reason):
-                    gm._LocalMapClient().get("/map_obj.json", 512)
+                    gm._PythonMapTransport().get("/map_obj.json", 512)
                 conn.return_value.close.assert_called_once()
         sampler = gm.GameMapSampler()
         with patch.object(sampler._client, "json", return_value=dict(INFO, map_max=[-2048, 0])):

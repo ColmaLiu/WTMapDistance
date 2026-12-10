@@ -10,8 +10,10 @@ from http.client import HTTPConnection, HTTPException, RemoteDisconnected
 from io import BytesIO
 import json
 import math
+import os
 from pathlib import Path
 import re
+import sys
 from tempfile import NamedTemporaryFile
 from threading import Event, Lock, Thread
 import time
@@ -19,16 +21,15 @@ import time
 import numpy as np
 from PIL import Image
 
-
-class _Unavailable(Exception):
-    """Reasons are fixed strings safe to save in a dataset."""
+from .map_transport import FrameworkMapTransport, TransportError as _Unavailable
 
 
-class _LocalMapClient:
+class _PythonMapTransport:
     """One worker owns this connection. HTTPConnection reconnects after close()."""
 
     def __init__(self):
         self.connection = HTTPConnection("127.0.0.1", 8111, timeout=1.0)
+        self.diagnostics = {}
 
     def close(self):
         self.connection.close()
@@ -38,18 +39,21 @@ class _LocalMapClient:
         return self.connection.getresponse()
 
     def get(self, path: str, limit: int) -> bytes:
+        diag = self.diagnostics = {"transport": "python_http", "endpoint": path,
+                                   "received_bytes": 0, "declared_bytes": None, "http_status": None}
         deadline = time.monotonic() + 1.5
         reused = self.connection.sock is not None
         try:
             try:
                 response = self._response(path)
-            except (RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+            except (RemoteDisconnected, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 # The server may have already retired a previously idle socket.
                 if not reused:
                     raise
                 self.close()
                 response = self._response(path)
             with response:
+                diag.update(http_status=response.status, declared_bytes=response.length)
                 if response.status != 200:
                     raise _Unavailable("http_error")
                 if response.length is not None and response.length > limit:
@@ -64,22 +68,52 @@ class _LocalMapClient:
                             raise _Unavailable("incomplete")
                         return bytes(data)
                     data.extend(block)
+                    diag["received_bytes"] = len(data)
                 raise _Unavailable("oversized")
         except _Unavailable:
             self.close()
             raise
         except (OSError, HTTPException) as exc:
             self.close()
-            raise _Unavailable("connection_error") from exc
+            diag["error_detail"] = type(exc).__name__
+            if isinstance(exc, OSError) and exc.errno is not None:
+                diag["error_detail"] += f" ({exc.errno})"
+            raise _Unavailable("timeout" if isinstance(exc, TimeoutError) else "connection_error") from exc
+
+
+class _LocalMapClient:
+    def __init__(self, transport=None):
+        if transport is None:
+            # The Windows distribution includes the framework client. Source
+            # checkouts can still run before the optional helper is compiled.
+            use_framework = os.name == "nt" and (getattr(sys, "frozen", False) or
+                            Path(__file__).with_name("wtmd_map_http.exe").is_file())
+            transport = FrameworkMapTransport() if use_framework else _PythonMapTransport()
+        self.transport = transport
+
+    @property
+    def diagnostics(self):
+        return self.transport.diagnostics
+
+    def close(self):
+        self.transport.close()
+
+    def get(self, path, limit):
+        return self.transport.get(path, limit)
 
     def json(self, path: str):
         data = self.get(path, 512 * 1024)
         if not data:
             raise _Unavailable("empty_body")
+        if not data.strip():
+            raise _Unavailable("whitespace_body")
         try:
-            return json.loads(data)
+            value = json.loads(data)
         except (ValueError, UnicodeError, RecursionError) as exc:
             raise _Unavailable("bad_json") from exc
+        if value is None:
+            raise _Unavailable("json_null")
+        return value
 
 
 def _number(value) -> bool:
@@ -211,12 +245,12 @@ class _MapImage:
 class GameMapSampler:
     """Read-only snapshots of recent 8111 samples. No requests before start()."""
 
-    def __init__(self, map_dir: Path | None = None, *, poll_interval: float = 1 / 8):
+    def __init__(self, map_dir: Path | None = None, *, poll_interval: float = 1 / 8, transport=None):
         if not math.isfinite(poll_interval) or poll_interval <= 0:
             raise ValueError("poll_interval must be positive")
         self._directory = map_dir
         self._poll_interval = poll_interval
-        self._client = _LocalMapClient()
+        self._client = _LocalMapClient(transport)
         self._stop = Event()
         self._lock = Lock()
         self._history = deque(maxlen=32)
@@ -225,6 +259,7 @@ class GameMapSampler:
         self._geometry = None
         self._digest = None
         self._image_status = "pending"
+        self._image_failure = None
         self._retry_image_at = 0.0
 
     def start(self) -> None:
@@ -309,6 +344,8 @@ class GameMapSampler:
                 player, kind = None, None
                 player_error = str(exc)
             end = time.monotonic()
+            # The map check below is a different request on the same connection.
+            objects_request = dict(self._client.diagnostics)
             if self._stop.is_set():
                 return
             if self._read_info() != info:
@@ -322,10 +359,13 @@ class GameMapSampler:
                       "map_image_sha256": self._digest, "map_image_status": self._image_status}
             if player_error is not None:
                 sample["player_status"] = player_error
+            sample["request_diagnostics"] = objects_request
+            if self._image_failure:
+                sample["map_image_request"] = self._image_failure
         except _Unavailable as exc:
             self._reset_map(None)
             observed = time.monotonic()
-            sample = {"status": str(exc)}
+            sample = {"status": str(exc), "request_diagnostics": dict(self._client.diagnostics)}
         with self._lock:
             self._history.append((time.monotonic(), observed, sample))
         if (self._geometry and not self._digest
@@ -336,13 +376,16 @@ class GameMapSampler:
         self._geometry = info
         self._digest = None
         self._image_status = "pending"
+        self._image_failure = None
         self._retry_image_at = 0.0
 
     def _update_image(self):
         gen = self._geometry.get("map_generation")
         path = "/map.img" if gen is None else f"/map.img?gen={gen}"
+        retry_after = 30
         try:
             data = self._client.get(path, 4 * 1024 * 1024)
+            image_request = dict(self._client.diagnostics)
             if self._stop.is_set():
                 return
             if self._read_info() != self._geometry:
@@ -359,8 +402,14 @@ class GameMapSampler:
                 self._images.append(image)
             self._digest = digest
             self._image_status = "ok"
+            self._image_failure = None
         except _Unavailable as exc:
             self._image_status = str(exc)
+            self._image_failure = dict(self._client.diagnostics)
+            if self._image_status in ("unsupported_image", "invalid_image"):
+                self._image_failure = image_request
+            if self._image_status in ("connection_error", "timeout", "incomplete", "map_changed"):
+                retry_after = 1
         except (ImportError, OSError):
             self._image_status = "cache_error"
-        self._retry_image_at = time.monotonic() + 30
+        self._retry_image_at = time.monotonic() + retry_after
