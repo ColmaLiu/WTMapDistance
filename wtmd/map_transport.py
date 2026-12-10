@@ -14,6 +14,10 @@ _RESULTS = {"ok", "connection_error", "timeout", "http_error", "incomplete", "ov
 class TransportError(Exception):
     """A short failure code suitable for an offline trace."""
 
+    def __init__(self, code, *, partial_body=None):
+        super().__init__(code)
+        self.partial_body = partial_body
+
 
 class FrameworkMapTransport:
     """Owned by the sampler thread. Launch the helper on the first request."""
@@ -46,7 +50,7 @@ class FrameworkMapTransport:
             proc.kill()
             proc.wait()
 
-    def get(self, path: str, limit: int) -> bytes:
+    def get(self, path: str, limit: int, *, error_prefix: int = 0) -> bytes:
         if path in ("/map_info.json", "/map_obj.json"):
             maximum = 512 * 1024
         else:
@@ -56,6 +60,8 @@ class FrameworkMapTransport:
             maximum = 4 * 1024 * 1024
         if type(limit) is not int or not 0 < limit <= maximum:
             raise ValueError("invalid map response limit")
+        if type(error_prefix) is not int or not 0 <= error_prefix <= limit:
+            raise ValueError("invalid error response prefix")
 
         self.diagnostics = {"transport": "framework_http", "endpoint": path.split("?")[0],
                             "http_status": None, "declared_bytes": None, "received_bytes": 0}
@@ -65,7 +71,8 @@ class FrameworkMapTransport:
             if self._process is None:
                 self._process = self._start()
             proc = self._process
-            proc.stdin.write(f"{limit} {path}\n".encode("ascii"))
+            suffix = f" {error_prefix}" if error_prefix else ""
+            proc.stdin.write(f"{limit} {path}{suffix}\n".encode("ascii"))
             proc.stdin.flush()
             header = proc.stdout.readline(192)
             if not header.endswith(b"\n"):
@@ -79,7 +86,11 @@ class FrameworkMapTransport:
             if detail != "-":
                 self.diagnostics["error_detail"] = detail
             if status != "ok":
-                raise TransportError(status)
+                size = min(received, error_prefix)
+                prefix = proc.stdout.read(size) if size else None
+                if size and len(prefix) != size:
+                    raise ValueError("short error prefix")
+                raise TransportError(status, partial_body=prefix)
             if http != 200 or received > limit or declared not in (-1, received):
                 raise ValueError("inconsistent reply")
             body = proc.stdout.read(received)

@@ -202,7 +202,7 @@ def test_preview_while_game_in_background_uses_last_game_frame(controller, monke
     controller._preview_settings = live.capture_settings
     monkeypatch.setattr(module, "is_war_thunder_foreground", lambda: False)
     monkeypatch.setattr(controller, "_capture", lambda *_: pytest.fail("desktop captured"))
-    monkeypatch.setattr(controller, "_fail", lambda *_: None)
+    monkeypatch.setattr(controller, "_fail", lambda *_, **kwargs: None)
     shown = []
     monkeypatch.setattr(controller.window, "show_preview", shown.append)
     controller.test_current_map()
@@ -226,20 +226,54 @@ def test_failed_localization_keeps_8111_diagnostics_in_hotkey_trace(controller, 
     pixels = np.zeros((30, 50, 3), np.uint8)
     telemetry = {"status": "connection_error", "request_diagnostics": {"endpoint": "/map_info.json"}}
     controller._baseline = module.LiveFrame(module.Sample(now, now, pixels, telemetry), "game")
-    controller._post_frames["220"] = module.LiveFrame(module.Sample(now + .22, now + .22, pixels, telemetry), "game")
-    controller._trigger_at = now
-    controller._event_config = AppConfig()
-    controller._busy = True
-    session = controller._debug_session = DebugSession({}, root=tmp_path, started_monotonic=now)
+    controller._baseline.sample.start = controller._baseline.sample.end = now - .1
+    controller.window.settings.debug_enabled.setChecked(True)
+    controller._baseline_region = controller.window.current_config().capture_settings
+    monkeypatch.setattr(module, "DebugSession", lambda *args, **kw: DebugSession(*args, root=tmp_path, **kw))
     monkeypatch.setattr(module, "is_war_thunder_foreground", lambda: True)
     monkeypatch.setattr(controller.overlay, "show_message", lambda *_: None)
+    monkeypatch.setattr(controller, "_capture", lambda *_: module.LiveFrame(
+        module.Sample(now + .22, now + .22, pixels, telemetry), "game"))
+    controller._on_hotkey(now)
+    session = controller._debug_session
+    controller._capture_post_frame(220, controller._generation)
     controller._finish_hotkey_capture(controller._generation)
     until_idle(controller)
     result = analyze_session(session.folder)
     assert result["outcome"] == "minimap_location_failed" and result["distance_m"] is None
     assert result["baseline_telemetry"] == telemetry
     assert result["post_frames"]["220"]["telemetry"] == telemetry
+    assert (session.folder / "full" / "baseline.png").is_file()
+    assert (session.folder / "full" / "after-220ms.png").is_file()
     assert "地图信息接口连接失败" in controller.window.detection_status.text()
+
+
+def test_debug_without_baseline_keeps_post_frame_and_telemetry(controller, monkeypatch, tmp_path):
+    import gzip
+    import json
+    from wtmd.debug_trace import DebugSession
+
+    now = monotonic()
+    rgb = np.full((12, 16, 3), (17, 87, 145), np.uint8)
+    controller.window.settings.debug_enabled.setChecked(True)
+    evidence = {"requests": [{"request_id": 1, "body_base64": "bnVsbA=="}], "samples": []}
+    controller._sampler = SimpleNamespace(snapshot=lambda _: {"status": "no_player"},
+                                          debug_evidence=lambda *_: evidence, stop=lambda: None)
+    monkeypatch.setattr(module, "DebugSession", lambda *args, **kw: DebugSession(*args, root=tmp_path, **kw))
+    monkeypatch.setattr(module, "is_war_thunder_foreground", lambda: True)
+    monkeypatch.setattr(controller.overlay, "show_message", lambda *_: None)
+    monkeypatch.setattr(controller, "_capture", lambda *_: module.LiveFrame(
+        module.Sample(now + .12, now + .12, rgb, {"status": "no_player"}), "game"))
+    controller._on_hotkey(now)
+    session = controller._debug_session
+    controller._capture_post_frame(120, controller._generation)
+    controller._finish_hotkey_capture(controller._generation)
+    trace = json.loads(session.trace_path.read_text("utf-8"))
+    assert trace["status"] == "failed" and trace["events"][-1]["details"]["failure_stage"] == "baseline_capture"
+    assert set(trace["full_frames"]) == {"after-120ms"}
+    assert (session.folder / "full" / "after-120ms.png").is_file()
+    assert json.loads(gzip.decompress((session.folder / "telemetry.json.gz").read_bytes())) == evidence
+    assert trace["context"]["telemetry_at_trigger"]["status"] == "no_player"
 
 
 def test_hotkey_queued_behind_capture_uses_prior_native_frame(controller, monkeypatch):

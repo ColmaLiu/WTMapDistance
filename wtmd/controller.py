@@ -76,6 +76,7 @@ class ApplicationController(QObject):
         self._monitoring = True
         self._debug_session: DebugSession | None = None
         self._debug_baseline_age_ms: float | None = None
+        self._missing_baseline_reason = ""
 
         self.hotkey.activated.connect(self._on_hotkey)
         self.hotkey.failed.connect(self._hotkey_failed)
@@ -84,6 +85,7 @@ class ApplicationController(QObject):
         self.window.previewRequested.connect(self.preview_overlay)
         self.window.overlaySaveRequested.connect(self.save_overlay_placement)
         self.window.saveRequested.connect(self.save_config)
+        self.window.settings.debug_enabled.toggled.connect(self._debug_toggled)
         self.window.closing.connect(self.app.quit)
         self.overlay_editor.saveRequested.connect(self.save_overlay_placement)
         self.overlay_editor.editModeChanged.connect(self.window.set_overlay_editing)
@@ -101,9 +103,9 @@ class ApplicationController(QObject):
 
     def shutdown(self) -> None:
         self._worker.shutdown(wait=False, cancel_futures=True)
+        self._cancel_capture("程序退出")
         self._stop_sampler()
         self._release_game_capture()
-        self._cancel_capture("程序退出")
         self.baseline_timer.stop()
         self.hotkey.stop()
         self.overlay.close()
@@ -118,11 +120,11 @@ class ApplicationController(QObject):
             if not self._monitoring:
                 return
         else:
+            self._cancel_capture("监听已停止")
             self._stop_sampler()
             self.hotkey.stop()
             self.baseline_timer.stop()
             self._release_game_capture()
-            self._cancel_capture("监听已停止")
         self._log("监听已开启" if active else "监听已停止")
 
     def _hotkey_failed(self, detail: str) -> None:
@@ -135,7 +137,14 @@ class ApplicationController(QObject):
     def _start_sampler(self) -> None:
         if self._sampler is None:
             self._sampler = GameMapSampler()
+            self._sampler.set_debug_enabled(self.window.current_config().debug_enabled)
             self._sampler.start()
+
+    def _debug_toggled(self, enabled: bool) -> None:
+        if self._sampler is not None:
+            if not enabled:
+                self._debug_evidence()
+            self._sampler.set_debug_enabled(enabled)
 
     def _stop_sampler(self) -> None:
         if self._sampler is not None:
@@ -190,6 +199,14 @@ class ApplicationController(QObject):
         self.overlay_editor.close()
 
     def _capture(self, live: AppConfig) -> LiveFrame | None:
+        try:
+            return self._capture_frame(live)
+        except Exception as exc:
+            self._capture_problem = f"截图失败：{exc}"
+            self._debug_event("capture_exception", reason=self._capture_problem, traceback=traceback.format_exc())
+            return None
+
+    def _capture_frame(self, live: AppConfig) -> LiveFrame | None:
         if live.game_only or is_war_thunder_foreground():
             if self._window_api is None:
                 self._window_api = WindowAPI()
@@ -201,7 +218,7 @@ class ApplicationController(QObject):
                 target = game.target()
                 frame = LiveFrame(game.grab(target), target)
             except NoNewFrame:
-                self._capture_problem = ""
+                self._capture_problem = "未收到新的游戏画面"
                 return None
             except Unavailable as exc:
                 self._capture_problem = str(exc)
@@ -212,6 +229,7 @@ class ApplicationController(QObject):
             start = monotonic()
             rgb = capture_screen(live.screen_index)
             if rgb is None:
+                self._capture_problem = "无法取得所选显示器的画面"
                 return None
             sample = Sample(start, monotonic(), rgb)
             height, width = rgb.shape[:2]
@@ -221,6 +239,8 @@ class ApplicationController(QObject):
         if self._sampler:
             sample.telemetry = self._sampler.snapshot((sample.start + sample.end) / 2)
             frame.basemap_rgb = self._sampler.map_image(sample.telemetry)
+            if live.debug_enabled:
+                frame.basemap_png = self._sampler.snapshot_map_png(sample.telemetry)
         return frame
 
     def _release_game_capture(self) -> None:
@@ -239,6 +259,7 @@ class ApplicationController(QObject):
         self._trigger_at = None
         self._debug_finalize("cancelled", reason)
         self._debug_session = None
+        self._missing_baseline_reason = ""
 
     def _update_baseline(self) -> None:
         if self._busy or not self._monitoring:
@@ -276,12 +297,19 @@ class ApplicationController(QObject):
         self._debug_session = (
             self._start_debug_session(live, trigger_monotonic) if live.debug_enabled else None
         )
+        self._missing_baseline_reason = ""
         if (self._baseline is None or not 0 < trigger_monotonic - self._baseline.sample.end <= 0.6
                 or self._baseline_region != live.capture_settings):
-            self._fail(self._capture_problem or "缺少按键前的小地图，请稍后再标记", stage="baseline_capture")
-            self._debug_session = None
-            return
-        self._debug_baseline_age_ms = round((trigger_monotonic - self._baseline.sample.end) * 1000, 2)
+            reason = self._capture_problem or "缺少按键前的小地图，请稍后再标记"
+            if self._debug_session is None:
+                self._fail(reason, stage="baseline_capture")
+                return
+            self._baseline = None
+            self._missing_baseline_reason = reason
+            self._debug_event("baseline_unavailable", reason=reason)
+        else:
+            self._debug_baseline_age_ms = round((trigger_monotonic - self._baseline.sample.end) * 1000, 2)
+            self._debug_input("baseline", self._baseline)
         self._busy = True
         self._event_config = live
         self._trigger_at = trigger_monotonic
@@ -304,13 +332,18 @@ class ApplicationController(QObject):
         if live.game_only and not is_war_thunder_foreground():
             self._cancel_capture("截图期间游戏切到后台")
             return
-        if (frame is not None and self._trigger_at is not None
-                and self._trigger_at <= frame.sample.start <= self._trigger_at + LIVE_FINISH_DELAY_MS / 1000):
+        accepted = (frame is not None and self._trigger_at is not None
+                    and self._trigger_at <= frame.sample.start <= self._trigger_at + LIVE_FINISH_DELAY_MS / 1000)
+        reason = None if accepted else ("画面时间超出点标取样窗口" if frame is not None else
+                                        self._capture_problem or "没有取得画面")
+        if frame is not None:
+            self._debug_input(f"after-{requested_delay_ms}ms", frame, accepted=accepted, reason=reason)
+        if accepted:
             self._post_frames[str(requested_delay_ms)] = frame
         elif self._debug_session:
             self._debug_event(
                 "post_frame_capture_failed",
-                requested_delay_ms=requested_delay_ms,
+                requested_delay_ms=requested_delay_ms, reason=reason,
             )
 
     def _finish_hotkey_capture(self, generation: int) -> None:
@@ -318,6 +351,11 @@ class ApplicationController(QObject):
             return
         if self._event_config.game_only and not is_war_thunder_foreground():
             self._cancel_capture("游戏已切到后台")
+            return
+        self._debug_evidence()
+        if self._missing_baseline_reason:
+            self._fail(self._missing_baseline_reason, stage="baseline_capture")
+            self._reset_event()
             return
         if not self._post_frames or self._baseline is None:
             self._fail(self._capture_problem or "黄标出现后截图失败", stage="post_capture")
@@ -429,6 +467,7 @@ class ApplicationController(QObject):
         self._trigger_at = None
         self._debug_session = None
         self._debug_baseline_age_ms = None
+        self._missing_baseline_reason = ""
 
     def _calculate(
         self, frame: np.ndarray, marker: MarkerCandidate, telemetry: dict | None = None,
@@ -486,7 +525,6 @@ class ApplicationController(QObject):
             shape=list(baseline.shape),
             candidates=[asdict(item) for item in before_candidates],
         )
-        saved_maps = set()
         for delay_ms, sample in post.items():
             frame = sample.rgb
             key = f"after-{delay_ms}ms"
@@ -498,12 +536,6 @@ class ApplicationController(QObject):
                 annotate_detection(frame, candidates, None, None),
             )
             telemetry = sample.telemetry
-            digest = telemetry.get("map_image_sha256") if telemetry else None
-            if digest and digest not in saved_maps and self._debug_session and self._sampler:
-                if self._sampler.save_snapshot_map(telemetry, self._debug_session.folder / "maps"):
-                    saved_maps.add(digest)
-                else:
-                    self._debug_event("map_save_failed", map_image_sha256=digest)
             self._debug_event(
                 "post_frame_captured",
                 requested_delay_ms=int(delay_ms),
@@ -512,6 +544,33 @@ class ApplicationController(QObject):
                 shape=list(frame.shape),
                 candidates=[asdict(item) for item in candidates],
             )
+
+    def _debug_input(self, key: str, frame: LiveFrame, *, accepted=True, reason=None) -> None:
+        session = self._debug_session
+        if session is None:
+            return
+        try:
+            self._debug_map(session, frame.sample.telemetry, frame.basemap_png)
+            session.save_full_frame(key, frame, accepted=accepted, reason=reason)
+        except Exception as exc:
+            self._disable_debug_session(exc)
+
+    def _debug_map(self, session: DebugSession, snapshot: dict | None, png: bytes | None = None) -> None:
+        digest = (snapshot or {}).get("map_image_sha256")
+        if digest:
+            if png is None and self._sampler:
+                png = self._sampler.snapshot_map_png(snapshot)
+            session.save_map(digest, png)
+
+    def _debug_evidence(self) -> None:
+        session = self._debug_session
+        if session is None or self._sampler is None or "telemetry_evidence" in session.data:
+            return
+        try:
+            evidence = self._sampler.debug_evidence(session.origin - 2, monotonic(), session.origin)
+            session.save_telemetry(evidence)
+        except Exception as exc:
+            self._debug_event("telemetry_evidence_failed", reason=str(exc))
 
     def _debug_event(self, stage: str, **details: object) -> None:
         if self._debug_session is None:
@@ -545,20 +604,30 @@ class ApplicationController(QObject):
     def _debug_finalize(self, status: str, message: str, **details: object) -> None:
         if self._debug_session is None:
             return
+        self._debug_evidence()
+        session = self._debug_session
+        if session is None:
+            return
         try:
-            self._debug_session.finalize(status, message, **details)
+            session.finalize(status, message, **details)
+            if session.data.get("write_errors"):
+                self._log(f"调试会话部分文件写入失败，请查看 {session.trace_path}")
         except Exception as exc:
             self._disable_debug_session(exc)
 
     def _disable_debug_session(self, error: Exception) -> None:
-        folder = self._debug_session.folder if self._debug_session else "未知目录"
+        session = self._debug_session
+        folder = session.folder if session else "未知目录"
         self._debug_session = None
+        if session is not None:
+            session.close_writer()
         self._log(f"调试记录写入失败: {error}（会话目录: {folder}）")
 
     def _start_debug_session(
         self,
         live: AppConfig,
         trigger_monotonic: float,
+        session_kind: str = "hotkey",
     ) -> DebugSession | None:
         try:
             process_name, window_title = foreground_process()
@@ -582,10 +651,12 @@ class ApplicationController(QObject):
             baseline_age_ms = None
             if self._baseline is not None:
                 baseline_age_ms = round((trigger_monotonic - self._baseline.sample.end) * 1000, 2)
+            telemetry = self._sampler.snapshot(trigger_monotonic) if self._sampler else None
             session = DebugSession(
                 {
                     "live_config": live.to_dict(),
                     "saved_config": self.config.to_dict(),
+                    "telemetry_at_trigger": telemetry,
                     "foreground": {"process": process_name, "title": window_title},
                     "runtime": {
                         "monitoring": self._monitoring,
@@ -593,6 +664,7 @@ class ApplicationController(QObject):
                         "baseline_available": self._baseline is not None,
                         "baseline_shape": list(self._baseline.sample.rgb.shape) if self._baseline is not None else None,
                         "baseline_age_ms": baseline_age_ms,
+                        "capture_problem": self._capture_problem,
                     },
                     "screens": screens,
                     "algorithm": {
@@ -605,7 +677,9 @@ class ApplicationController(QObject):
                     },
                 },
                 started_monotonic=trigger_monotonic,
+                session_kind=session_kind,
             )
+            self._debug_map(session, telemetry)
             self._log(f"调试会话目录: {session.folder}")
             return session
         except Exception as exc:
@@ -641,14 +715,20 @@ class ApplicationController(QObject):
             return
         self.window.begin_measurement("正在定位小地图")
         live = self.window.current_config()
+        self._debug_session = self._start_debug_session(live, monotonic(), "map-test") if live.debug_enabled else None
         frame = None
         if not live.game_only or is_war_thunder_foreground():
             frame = self._capture(live)
-        if frame is None and self._preview_settings == live.capture_settings:
+        cached = frame is None and self._preview_settings == live.capture_settings
+        if cached:
             frame = self._preview_frame
         if frame is None:
-            self._fail(self._capture_problem or "请先在开启监听时切到游戏显示小地图，再返回测试")
+            self._fail(self._capture_problem or "请先在开启监听时切到游戏显示小地图，再返回测试", stage="baseline_capture")
+            self._debug_session = None
             return
+        self._debug_input("preview", frame)
+        self._debug_event("preview_frame", cached=cached, age_ms=round(1000 * (monotonic() - frame.sample.end), 2))
+        self._debug_evidence()
         self._busy = True
         future = self._worker.submit(locate_frame, self._locator, frame)
         self._when_ready(self._generation, future,
@@ -657,26 +737,34 @@ class ApplicationController(QObject):
     def _preview_ready(self, future, frame: LiveFrame) -> None:
         self._busy = False
         try:
-            region = future.result()
+            self._analyze_preview(future.result(), frame)
         except MapLocationError as exc:
             self.window.region_status.setText("定位失败")
-            self._fail(str(exc))
-            return
+            self._fail(str(exc), stage="minimap_location")
         except Exception as exc:
-            self._fail(f"小地图定位失败：{exc}")
-            return
+            self._debug_event("unhandled_exception", traceback=traceback.format_exc())
+            self._fail(f"地图测试失败：{exc}", stage="exception")
+        finally:
+            self._debug_session = None
+
+    def _analyze_preview(self, region, frame: LiveFrame) -> None:
         age = max(0, monotonic() - frame.sample.end)
         self.window.region_status.setText(f"{region.source} · {age:.1f} 秒前的画面")
         sample = crop(frame, region)
         self.window.show_preview(sample.rgb)
         candidates = detect_marker_candidates(sample.rgb)
+        if self._debug_session:
+            self._debug_event("minimap_location", source=region.source, rect=region.rect,
+                              registration=asdict(region.registration))
+            self._debug_save_rgb("preview", sample.rgb)
         if not candidates:
-            self._fail("当前地图中未识别到黄色候选")
+            self._fail("当前地图中未识别到黄色候选", stage="candidate_selection")
             return
         result = self._calculate(sample.rgb, candidates[0], sample.telemetry, frame.basemap_rgb)
         if result:
             self.window.show_preview(sample.rgb, result)
             self._show_result(result, preview=True)
+            self._debug_finalize("success", format_distance(result.distance_m), result=asdict(result))
 
     def preview_overlay(self) -> None:
         if self.overlay_editor.editing:

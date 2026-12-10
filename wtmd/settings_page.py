@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QKeySequence
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFormLayout, QFrame, QHBoxLayout,
     QKeySequenceEdit, QLabel, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 
 from .hotkey import hotkey_to_qt_sequence, qt_sequence_to_hotkey
 from .models import AppConfig
+from .paths import debug_dir
 
 
 class SettingsPage(QWidget):
@@ -53,7 +54,8 @@ class SettingsPage(QWidget):
         self.capture_method.addItem("前台游戏画面", "dxgi")
         self.capture_method.addItem("窗口捕获 · WGC", "wgc")
         self.capture_method.setToolTip("前台游戏画面只截取屏幕上可见的游戏区域。游戏被其他窗口遮挡时可使用窗口捕获。")
-        self.debug_enabled = QCheckBox("保存每次标记的调试会话")
+        self.debug_enabled = QCheckBox("记录点标和地图测试")
+        self.debug_enabled.setToolTip("保存完整取样画面、8111 响应和识别结果，供离线排查。")
         self.screen_index = QSpinBox()
         self.screen_index.setRange(0, 8)
         self.screen_index.setToolTip("游戏内距离提示显示在哪个屏幕上。显示器从 0 开始编号。")
@@ -65,7 +67,12 @@ class SettingsPage(QWidget):
         )
         basic.setRowVisible(self.restrict_game, False)
         basic.addRow("提示显示器", self.screen_index)
-        basic.addRow("调试记录", self.debug_enabled)
+        debug_actions = QHBoxLayout()
+        debug_actions.addWidget(self.debug_enabled)
+        open_debug = QPushButton("打开记录目录")
+        open_debug.clicked.connect(self._open_debug_dir)
+        debug_actions.addWidget(open_debug)
+        basic.addRow("调试记录", debug_actions)
 
         sections.addStretch()
         scroll.setWidget(content)
@@ -121,6 +128,14 @@ class SettingsPage(QWidget):
         if "hotkey" in changed:
             changed["hotkey"] = qt_sequence_to_hotkey(changed["hotkey"])
         return replace(self._base, **changed)
+
+    def _open_debug_dir(self) -> None:
+        try:
+            path = debug_dir()
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+                self._feedback(f"请在文件资源管理器打开 {path}", "error")
+        except OSError as exc:
+            self._feedback(f"无法打开调试记录目录：{exc}", "error")
 
     def _edited(self) -> None:
         if not self._loading:

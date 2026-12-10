@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -7,7 +8,7 @@ from threading import Thread
 
 import pytest
 
-from wtmd import map_transport
+from wtmd import game_map, map_transport
 
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="requires Windows .NET Framework")
@@ -100,6 +101,9 @@ def test_bad_response_lengths_redirects_and_empty_bodies(helper, monkeypatch):
                 client.get(path, 100)
             assert client.diagnostics["declared_bytes"] == 12
             assert client.diagnostics["received_bytes"] == 4
+            with pytest.raises(map_transport.TransportError) as exc:
+                client.get(path, 100, error_prefix=2)
+            assert exc.value.partial_body == b"12"
             routes[path] = 200, {"Connection": "close"}, b"[]"
             assert client.get(path, 100) == b"[]"
             assert client.diagnostics["declared_bytes"] is None
@@ -109,3 +113,33 @@ def test_bad_response_lengths_redirects_and_empty_bodies(helper, monkeypatch):
             assert all(sent == path for sent, _ in visits)
         finally:
             client.close()
+
+
+def test_both_transports_report_partial_and_failed_http_evidence(helper, monkeypatch):
+    monkeypatch.setattr(map_transport, "HELPER", helper)
+    routes, visits = {}, []
+    path = "/map_info.json"
+    with endpoint(routes, visits) as port:
+        monkeypatch.setattr(game_map, "HTTPConnection", lambda host, _, timeout: HTTPConnection(host, port, timeout))
+        for transport in (map_transport.FrameworkMapTransport(port), game_map._PythonMapTransport()):
+            sampler = game_map.GameMapSampler(transport=transport)
+            try:
+                sampler.set_debug_enabled(True)
+                start = game_map.time.monotonic()
+                routes[path] = 200, {"Content-Length": "12", "Connection": "close"}, b"1234"
+                sampler._poll()
+                routes[path] = 503, {"Content-Length": "0"}, b""
+                sampler._poll()
+                partial, failure = sampler.debug_evidence(start, game_map.time.monotonic(), start)["requests"]
+                assert partial["result"] in {"incomplete", "connection_error"}
+                assert partial["http"]["declared_bytes"] == 12
+                assert partial["http"]["received_bytes"] == 4
+                assert partial["captured_bytes"] == 4
+                assert partial["body_state"] == "partial"
+                assert partial["body_base64"] == "MTIzNA=="
+                assert failure["result"] == "http_error"
+                assert failure["http"]["http_status"] == 503
+                assert failure["body_state"] == "unavailable"
+                assert failure["body_base64"] is None
+            finally:
+                sampler.stop()

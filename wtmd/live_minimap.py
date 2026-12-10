@@ -19,6 +19,7 @@ class LiveFrame:
     sample: Sample
     geometry: object
     basemap_rgb: np.ndarray | None = None
+    basemap_png: bytes | None = None
 
 
 @dataclass

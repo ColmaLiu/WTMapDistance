@@ -1,6 +1,7 @@
 """War Thunder localhost map observations and the corresponding HUD base maps."""
 from __future__ import annotations
 
+from base64 import b64encode
 from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass
@@ -38,11 +39,12 @@ class _PythonMapTransport:
         self.connection.request("GET", path, headers={"Connection": "keep-alive"})
         return self.connection.getresponse()
 
-    def get(self, path: str, limit: int) -> bytes:
+    def get(self, path: str, limit: int, *, error_prefix: int = 0) -> bytes:
         diag = self.diagnostics = {"transport": "python_http", "endpoint": path,
                                    "received_bytes": 0, "declared_bytes": None, "http_status": None}
         deadline = time.monotonic() + 1.5
         reused = self.connection.sock is not None
+        data = bytearray()
         try:
             try:
                 response = self._response(path)
@@ -58,7 +60,6 @@ class _PythonMapTransport:
                     raise _Unavailable("http_error")
                 if response.length is not None and response.length > limit:
                     raise _Unavailable("oversized")
-                data = bytearray()
                 while len(data) <= limit:
                     if time.monotonic() > deadline:
                         raise _Unavailable("timeout")
@@ -70,15 +71,19 @@ class _PythonMapTransport:
                     data.extend(block)
                     diag["received_bytes"] = len(data)
                 raise _Unavailable("oversized")
-        except _Unavailable:
+        except _Unavailable as exc:
             self.close()
+            if error_prefix and data:
+                exc.partial_body = bytes(data[:error_prefix])
             raise
         except (OSError, HTTPException) as exc:
             self.close()
             diag["error_detail"] = type(exc).__name__
             if isinstance(exc, OSError) and exc.errno is not None:
                 diag["error_detail"] += f" ({exc.errno})"
-            raise _Unavailable("timeout" if isinstance(exc, TimeoutError) else "connection_error") from exc
+            partial = bytes(data[:error_prefix]) if error_prefix and data else None
+            raise _Unavailable("timeout" if isinstance(exc, TimeoutError) else "connection_error",
+                               partial_body=partial) from exc
 
 
 class _LocalMapClient:
@@ -90,6 +95,8 @@ class _LocalMapClient:
                             Path(__file__).with_name("wtmd_map_http.exe").is_file())
             transport = FrameworkMapTransport() if use_framework else _PythonMapTransport()
         self.transport = transport
+        self.debug = None
+        self.sample_id = 0
 
     @property
     def diagnostics(self):
@@ -99,10 +106,37 @@ class _LocalMapClient:
         self.transport.close()
 
     def get(self, path, limit):
-        return self.transport.get(path, limit)
+        return self._read(path, limit, decode_json=False)
 
     def json(self, path: str):
-        data = self.get(path, 512 * 1024)
+        return self._read(path, 512 * 1024, decode_json=True)
+
+    def _read(self, path, limit, *, decode_json):
+        debug = self.debug
+        if debug is None:
+            data = self.transport.get(path, limit)
+            return self._decode_json(data) if decode_json else data
+
+        debug.begin_request(self.sample_id, path, time.monotonic())
+        data, result, complete = None, "ok", False
+        try:
+            if isinstance(self.transport, (_PythonMapTransport, FrameworkMapTransport)):
+                data = self.transport.get(path, limit, error_prefix=min(limit, debug.BODY_LIMIT))
+            else:
+                data = self.transport.get(path, limit)
+            complete = True
+            return self._decode_json(data) if decode_json else data
+        except _Unavailable as exc:
+            result = str(exc)
+            if not complete:
+                data = exc.partial_body
+            raise
+        finally:
+            if self.debug is debug:
+                debug.finish_request(time.monotonic(), result, self.diagnostics, data, complete)
+
+    @staticmethod
+    def _decode_json(data):
         if not data:
             raise _Unavailable("empty_body")
         if not data.strip():
@@ -292,6 +326,91 @@ def _unavailable_sample(status):
             "ground_vehicle_xy": None, "ground_vehicle_status": "no_player", "ground_vehicle_candidates": []}
 
 
+class _DebugHistory:
+    # Ordinary JSON responses fit the same 512 KiB bound used by the live reader.
+    # A byte budget separately bounds retention if every response is large.
+    BODY_LIMIT = 512 * 1024
+    TOTAL_BYTES = 32 * 1024 * 1024
+    SECONDS = 16
+    REQUESTS = 256
+    SAMPLES = 128
+
+    def __init__(self, enabled_since):
+        self.enabled_since = enabled_since
+        self._lock = Lock()
+        self._requests = deque()
+        self._samples = deque()
+        self._bytes = 0
+        self._sequence = 0
+        self._last_removed_request = None
+        self._last_removed_sample = None
+        self._pending = None
+
+    def begin_request(self, sample_id, path, started):
+        with self._lock:
+            self._sequence += 1
+            self._pending = (self._sequence, sample_id, path, started)
+
+    def finish_request(self, finished, result, diagnostics, body, complete):
+        prefix = body[:self.BODY_LIMIT] if body is not None else None
+        size = len(prefix) if prefix is not None else 0
+        if prefix is None:
+            state = "unavailable"
+        elif len(body) > size or diagnostics.get("received_bytes", 0) > size:
+            state = "truncated" if complete else "partial_truncated"
+        else:
+            state = "complete" if complete else "partial"
+        with self._lock:
+            request_id, sample_id, path, started = self._pending
+            self._pending = None
+            row = {"request_id": request_id, "sample_id": sample_id, "path": path, "result": result,
+                   "http": dict(diagnostics), "body_state": state, "captured_bytes": size}
+            self._requests.append((started, finished, row, prefix))
+            self._bytes += size
+            while self._requests and (len(self._requests) > self.REQUESTS or self._bytes > self.TOTAL_BYTES
+                                      or self._requests[0][1] < finished - self.SECONDS):
+                _, self._last_removed_request, previous, _ = self._requests.popleft()
+                self._bytes -= previous["captured_bytes"]
+
+    def sample(self, observed, completed, sample, previous_anchor):
+        with self._lock:
+            self._samples.append((observed, completed, sample, previous_anchor))
+            while self._samples and (len(self._samples) > self.SAMPLES or self._samples[0][1] < completed - self.SECONDS):
+                _, self._last_removed_sample, _, _ = self._samples.popleft()
+
+    def export(self, start, end, origin):
+        def offset(stamp):
+            return round((stamp - origin) * 1000, 3) if stamp is not None else None
+
+        # The worker publishes immutable bytes and snapshots. Serialization and
+        # normalization of their timestamps run outside the sampling lock.
+        with self._lock:
+            requests = [r for r in self._requests if r[1] >= start and r[0] <= end]
+            samples = [s for s in self._samples if start <= s[1] <= end]
+            pending = self._pending
+            evicted = {"requests_ms": offset(self._last_removed_request), "samples_ms": offset(self._last_removed_sample)}
+        rows = []
+        for started, finished, row, body in requests:
+            rows.append({**row, "http": dict(row["http"]), "start_ms": offset(started), "end_ms": offset(finished),
+                         "body_base64": b64encode(body).decode("ascii") if body is not None else None})
+        if pending is not None and pending[3] <= end:
+            seq, sample_id, path, started = pending
+            rows.append({"request_id": seq, "sample_id": sample_id, "path": path, "start_ms": offset(started),
+                         "end_ms": None, "result": "in_progress", "http": None, "body_base64": None,
+                         "captured_bytes": 0, "body_state": "in_progress"})
+        return {"schema_version": 1, "window_ms": [offset(start), offset(end)],
+                "enabled_since_ms": offset(self.enabled_since), "evicted_through": evicted,
+                "limits": {"seconds": self.SECONDS, "requests": self.REQUESTS, "samples": self.SAMPLES,
+                           "bytes_per_body": self.BODY_LIMIT, "total_body_bytes": self.TOTAL_BYTES},
+                "requests": rows,
+                "samples": [{"sample_id": sample["sample_id"], "observed_ms": offset(observed),
+                             "completed_ms": offset(completed), "telemetry": deepcopy(sample),
+                             "previous_ground_anchor": None if anchor is None else {
+                                 "xy": list(anchor[0]), "observed_ms": offset(anchor[1]),
+                                 "age_ms": round((observed - anchor[1]) * 1000, 3)}}
+                            for observed, completed, sample, anchor in samples]}
+
+
 class GameMapSampler:
     """Read-only snapshots of recent 8111 samples. No requests before start()."""
 
@@ -319,6 +438,21 @@ class GameMapSampler:
         self._thread = Thread(target=self._run, name="wtmd-game-map", daemon=True)
         self._thread.start()
 
+    def set_debug_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            if enabled and self._client.debug is None:
+                self._client.debug = _DebugHistory(time.monotonic())
+            elif not enabled:
+                self._client.debug = None
+
+    def debug_evidence(self, start: float, end: float, origin: float) -> dict:
+        """Export the requested monotonic time window with offsets relative to origin."""
+        if not all(map(math.isfinite, (start, end, origin))) or end < start:
+            raise ValueError("invalid debug time window")
+        with self._lock:
+            debug = self._client.debug
+        return (debug or _DebugHistory(None)).export(start, end, origin)
+
     def stop(self) -> None:
         self._stop.set()
         if self._thread is not None:
@@ -333,7 +467,7 @@ class GameMapSampler:
                 if completed <= at:
                     age = round((at - observed) * 1000)
                     if age > 1500:
-                        return {**_unavailable_sample("stale"), "age_ms": age}
+                        return {**_unavailable_sample("stale"), "age_ms": age, "sample_id": sample["sample_id"]}
                     return {**deepcopy(sample), "age_ms": age}
         return _unavailable_sample("pending")
 
@@ -349,6 +483,11 @@ class GameMapSampler:
         """Get the read-only RGB map associated with a timestamped snapshot."""
         image = self._image_for(snapshot)
         return image.rgb if image is not None else None
+
+    def snapshot_map_png(self, snapshot: dict | None) -> bytes | None:
+        """Pin the immutable PNG matching this sample for deferred debug writes."""
+        image = self._image_for(snapshot)
+        return image.png if image is not None else None
 
     def save_snapshot_map(self, snapshot: dict | None, directory: Path) -> bool:
         image = self._image_for(snapshot)
@@ -407,6 +546,8 @@ class GameMapSampler:
         return point, "confirmed_candidate"
 
     def _poll(self):
+        self._client.sample_id += 1
+        previous_anchor = self._ground_anchor
         try:
             # The last successful post-request map check is also the first
             # bound on this object request. Discard the sample on any change.
@@ -433,6 +574,7 @@ class GameMapSampler:
             else:
                 self._geometry = current_info
             observed = (start + end) / 2
+            previous_anchor = self._ground_anchor
             ground_xy, ground_status = self._ground_vehicle(player, kind, candidates, observed, current_info)
             sample = {"status": "ok" if player is not None else "no_player",
                       "map": current_info, "player_xy": player, "player_object_type": kind,
@@ -451,7 +593,11 @@ class GameMapSampler:
             sample = _unavailable_sample(str(exc))
             sample["request_diagnostics"] = dict(self._client.diagnostics)
         with self._lock:
-            self._history.append((time.monotonic(), observed, sample))
+            sample["sample_id"] = self._client.sample_id
+            completed = time.monotonic()
+            self._history.append((completed, observed, sample))
+            if self._client.debug is not None:
+                self._client.debug.sample(observed, completed, sample, previous_anchor)
         if (self._geometry and not self._digest
                 and time.monotonic() >= self._retry_image_at and not self._stop.is_set()):
             self._update_image()
