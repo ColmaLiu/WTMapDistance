@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 from math import hypot
 from time import monotonic
@@ -82,9 +82,10 @@ class ApplicationController(QObject):
         self.window.monitoringToggled.connect(self.set_monitoring)
         self.window.testRequested.connect(self.test_current_map)
         self.window.previewRequested.connect(self.preview_overlay)
+        self.window.overlaySaveRequested.connect(self.save_overlay_placement)
         self.window.saveRequested.connect(self.save_config)
         self.window.closing.connect(self.app.quit)
-        self.overlay_editor.placementChanged.connect(self.save_overlay_placement)
+        self.overlay_editor.saveRequested.connect(self.save_overlay_placement)
         self.overlay_editor.editModeChanged.connect(self.window.set_overlay_editing)
         self.app.aboutToQuit.connect(self.shutdown)
 
@@ -171,14 +172,22 @@ class ApplicationController(QObject):
         self.window.settings.set_feedback("设置已保存")
         self._log("设置已保存")
 
-    def save_overlay_placement(self, x_ratio: float, y_ratio: float, scale: float) -> None:
-        self.config.overlay_x_ratio = x_ratio
-        self.config.overlay_y_ratio = y_ratio
-        self.config.overlay_scale = scale
-        self.store.save(self.config)
-        self._log(
-            f"提示位置已保存: ({x_ratio:.3f}, {y_ratio:.3f})，缩放 {scale:.2f}x"
-        )
+    def save_overlay_placement(self) -> None:
+        if not self.overlay_editor.editing:
+            return
+        x, y, scale = self.overlay_editor.placement()
+        config = replace(self.config, overlay_x_ratio=x, overlay_y_ratio=y, overlay_scale=scale)
+        if config != self.config:
+            try:
+                self.store.save(config)
+            except OSError as exc:
+                message = f"提示框设置保存失败，请重试。{exc}"
+                self.window.overlay_hint.setText(message)
+                self._log(message)
+                return
+            self.config = config
+            self._log(f"提示框已保存，位置 ({x:.3f}, {y:.3f})，大小 {scale:.0%}")
+        self.overlay_editor.close()
 
     def _capture(self, live: AppConfig) -> LiveFrame | None:
         if live.game_only or is_war_thunder_foreground():
@@ -446,19 +455,18 @@ class ApplicationController(QObject):
         return DistanceResult(measurement["distance_m"], measurement["source"],
                               tuple(measurement["player_xy"]), tuple(measurement["marker_xy"]))
 
-    def _show_result(self, result: DistanceResult, *, preview: bool = False) -> None:
+    def _show_overlay_message(self, text: str, duration_ms: int) -> None:
         if self.overlay_editor.editing:
-            self.overlay_editor.finish_edit()
-        text = format_distance(result.distance_m)
-        live = self.window.current_config()
+            return
         self.overlay.show_message(
-            text,
-            screen_index=live.screen_index,
-            x_ratio=self.config.overlay_x_ratio,
-            y_ratio=self.config.overlay_y_ratio,
-            duration_ms=self.config.overlay_duration_ms,
-            scale=self.config.overlay_scale,
+            text, self.window.current_config().screen_index,
+            self.config.overlay_x_ratio, self.config.overlay_y_ratio, duration_ms,
+            self.config.overlay_scale,
         )
+
+    def _show_result(self, result: DistanceResult, *, preview: bool = False) -> None:
+        text = format_distance(result.distance_m)
+        self._show_overlay_message(text, self.config.overlay_duration_ms)
         self.window.set_distance(result.distance_m, preview=preview)
         self._log(f"{'地图测试 · ' if preview else ''}{text}（{result.source}）")
 
@@ -672,8 +680,9 @@ class ApplicationController(QObject):
 
     def preview_overlay(self) -> None:
         if self.overlay_editor.editing:
-            self.overlay_editor.finish_edit()
+            self.overlay_editor.close()
             return
+        self.overlay.hide()
         live = self.window.current_config()
         self.overlay_editor.begin_edit(
             "标记距离 480 m",
@@ -689,21 +698,11 @@ class ApplicationController(QObject):
         stage: str = "runtime",
         finalize_debug: bool = True,
     ) -> None:
-        if self.overlay_editor.editing:
-            self.overlay_editor.finish_edit()
         if finalize_debug and self._debug_session:
             self._debug_finalize("failed", message, failure_stage=stage)
         self.window.set_detection_status(message, error=True)
         self._log(message)
-        live = self.window.current_config()
-        self.overlay.show_message(
-            message,
-            live.screen_index,
-            self.config.overlay_x_ratio,
-            self.config.overlay_y_ratio,
-            1600,
-            self.config.overlay_scale,
-        )
+        self._show_overlay_message(message, 1600)
 
     def _log(self, message: str) -> None:
         timestamp = datetime.now().strftime("%H:%M:%S")

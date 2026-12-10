@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QCloseEvent, QIcon
+from PySide6.QtGui import QCloseEvent, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -27,6 +27,7 @@ class MainWindow(QMainWindow):
     monitoringToggled = Signal(bool)
     testRequested = Signal()
     previewRequested = Signal()
+    overlaySaveRequested = Signal()
     saveRequested = Signal(object)
     closing = Signal()
 
@@ -153,10 +154,21 @@ class MainWindow(QMainWindow):
         self.player_status = self._source_row(result, "本人位置来源")
         self.scale_status = self._source_row(result, "地图尺度来源")
         result.addStretch(1)
-        self.preview_button = QPushButton("调整游戏内提示")
-        self.preview_button.setToolTip("预览提示框，可拖动调整位置和大小")
+        self.overlay_hint = QLabel()
+        self.overlay_hint.setObjectName("fieldCaption")
+        self.overlay_hint.setWordWrap(True)
+        result.addWidget(self.overlay_hint)
+        actions = QHBoxLayout()
+        self.preview_button = QPushButton()
         self.preview_button.clicked.connect(self.previewRequested)
-        result.addWidget(self.preview_button)
+        actions.addWidget(self.preview_button)
+        self.overlay_save_button = QPushButton("保存调整")
+        self.overlay_save_button.clicked.connect(self.overlaySaveRequested)
+        actions.addWidget(self.overlay_save_button)
+        result.addLayout(actions)
+        self.cancel_overlay_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self.cancel_overlay_shortcut.activated.connect(self.previewRequested)
+        self.set_overlay_editing(False)
         group.addWidget(result_panel, 2)
         self.begin_measurement(self._waiting_text())
         scroll = QScrollArea()
@@ -232,7 +244,12 @@ class MainWindow(QMainWindow):
         self.set_detection_status("地图测试 · 平面距离" if preview else "地图平面距离")
 
     def set_overlay_editing(self, editing: bool) -> None:
-        self.preview_button.setText("完成调整" if editing else "调整游戏内提示")
+        self.preview_button.setText("取消调整" if editing else "调整游戏内提示")
+        self.preview_button.setToolTip("恢复调整前的位置和大小" if editing else "预览并调整提示框的位置和大小")
+        self.overlay_save_button.setVisible(editing)
+        self.overlay_hint.setText("拖动提示框移动，滚动鼠标滚轮缩放。")
+        self.overlay_hint.setVisible(editing)
+        self.cancel_overlay_shortcut.setEnabled(editing)
 
     def show_preview(self, rgb: np.ndarray, result: DistanceResult | None = None) -> None:
         if result is None:
