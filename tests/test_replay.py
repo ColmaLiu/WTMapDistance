@@ -1,5 +1,7 @@
 import json
+from hashlib import sha256
 from pathlib import Path
+from shutil import copyfile
 
 import cv2
 import numpy as np
@@ -103,24 +105,56 @@ def test_timing_gap_and_competing_slots_never_duplicate_a_frame(tmp_path):
     assert analyze_event(folder, "all")["eligible"] is True
 
 
-def test_debug_entry_uses_same_scale_and_selected_frame(tmp_path):
-    folder = _record(tmp_path)
-    current = analyze_event(folder)
+def test_debug_entry_uses_same_scale_and_selected_frame(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("replay")
+    noise = np.random.default_rng(42).integers(40, 160, (80, 80), dtype=np.uint8)
+    terrain = cv2.cvtColor(cv2.resize(noise, (320, 320), interpolation=cv2.INTER_CUBIC), cv2.COLOR_GRAY2RGB)
+    marked = terrain.copy()
+    cv2.circle(marked, (110, 180), 9, (255, 220, 0), -1)
+    png = cv2.imencode(".png", terrain)[1].tobytes()
+    digest = sha256(png).hexdigest()
+    maps = tmp_path / "maps"
+    maps.mkdir()
+    map_file = maps / f"{digest}.png"
+    map_file.write_bytes(png)
+
+    frames = [("baseline", -95, terrain), ("after-00", 120, terrain), ("after-01", 220, marked),
+              ("after-02", 350, marked), ("after-03", 550, marked)]
+    telemetry = {"status": "ok", "age_ms": 10, "player_object_type": "ground_model",
+                 "player_xy": [0.75, 0.25], "map_image_status": "ok", "map_image_sha256": digest,
+                 "map": {"map_min": [0, 0], "map_max": [640, 1280]}}
+    folder = write_v1_event(tmp_path, frames, telemetry=telemetry)
     trace = _trace(folder)
-    trace["session_kind"] = "hotkey"
-    trace["context"]["live_config"] = trace["context"].pop("config")
-    for index, delay in enumerate((120, 220, 350)):
-        old_key, new_key = f"after-{index:02}", f"after-{delay}ms"
-        entry = trace["files"].pop(old_key)
-        new_name = new_key + ".png"
-        (folder / entry["path"]).rename(folder / new_name)
-        trace["files"][new_key] = dict(entry, path=new_name)
+    # Only the selected 220 ms frame places the player at pixel center (80, 160).
+    trace["files"]["after-01"]["telemetry"]["player_xy"] = [80.5 / 320, 160.5 / 320]
     _write(folder, "trace.json", trace)
-    debug_report = analyze_session(folder)
-    assert debug_report["selected_frame"] == "after-120ms"
-    assert debug_report["distance_m"] == current["measurement"]["distance_m"]
-    assert debug_report["scale"]["meters_per_pixel"] is None
-    assert debug_report["player_xy"] == current["measurement"]["player_xy"]
+
+    # The v1 debug format keeps the map inside the session and telemetry in capture events.
+    debug = tmp_path / "debug"
+    (debug / "maps").mkdir(parents=True)
+    copyfile(map_file, debug / "maps" / map_file.name)
+    files, events = {}, []
+    for key, offset, _ in frames:
+        entry = trace["files"][key]
+        debug_key = "baseline" if key == "baseline" else f"after-{offset}ms"
+        name = f"{debug_key}.png"
+        copyfile(folder / entry["path"], debug / name)
+        files[debug_key] = {"path": name, "shape": entry["shape"]}
+        if key != "baseline":
+            events.append({"stage": "post_frame_captured",
+                           "details": {"requested_delay_ms": offset, "telemetry": entry["telemetry"]}})
+    _write(debug, "trace.json", {"schema_version": 1, "session_kind": "hotkey", "files": files, "events": events})
+
+    recording = analyze_event(folder)
+    session = analyze_session(debug)
+    assert recording["eligible"] and recording["selected_frame"] == "after-01"
+    assert session["selected_frame"] == "after-220ms"
+    for result in (recording["measurement"], session["measurement"]):
+        assert result["player_xy"] == pytest.approx((80, 160), abs=0.25)
+        assert result["marker_xy"] == pytest.approx((110, 180), abs=0.25)
+        assert result["scale"]["meters_per_pixel_xy"] == pytest.approx((2, 4), rel=0.001)
+        # 30 px east at 2 m/px and 20 px south at 4 m/px gives 100 m.
+        assert result["distance_m"] == pytest.approx(100, abs=1)
 
 
 def test_debug_replays_recorded_localization_failure_without_a_crop(tmp_path):

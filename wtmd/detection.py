@@ -37,13 +37,12 @@ def _restore_marker_rings(hsv: np.ndarray, strong: np.ndarray) -> None:
             cv2.bitwise_or(seed, patch, dst=seed)
 
 
-def yellow_mask(rgb: np.ndarray, *, include_marker_edges: bool = True) -> np.ndarray:
+def yellow_mask(rgb: np.ndarray) -> np.ndarray:
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
     lower = np.array(YELLOW_HSV_LOWER, dtype=np.uint8)
     upper = np.array(YELLOW_HSV_UPPER, dtype=np.uint8)
     mask = cv2.inRange(hsv, lower, upper)
-    if include_marker_edges:
-        _restore_marker_rings(hsv, mask)
+    _restore_marker_rings(hsv, mask)
     kernel = np.ones((2, 2), np.uint8)
     # Opposite anchors keep an even-sized closing kernel from translating
     # every reported HUD point one pixel to the right and down.
@@ -98,85 +97,6 @@ def select_new_marker(
     if changed:
         return max(changed, key=lambda item: item.score)
     return None
-
-
-def _bright_player_core(rgb, yellow, scale, exclude):
-    # The player's pale core may split the yellow outline into two contours.
-    # Look for a single compact light core bordered by yellow on the same frame.
-    core = ((rgb.min(axis=2) > 155) & (rgb.max(axis=2) > 220)).astype(np.uint8)
-    _, labels, stats, centers = cv2.connectedComponentsWithStats(core)
-    radius = max(2, round(3 * scale))
-    kernel = np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)
-    candidates = []
-    for idx, (x, y, w, h, area) in enumerate(stats[1:], 1):
-        if not (3 * scale <= w <= 18 * scale and 3 * scale <= h <= 18 * scale
-                and 6 * scale**2 <= area <= 100 * scale**2):
-            continue
-        cx, cy = centers[idx]
-        if exclude and hypot(cx - exclude.x, cy - exclude.y) < 16 * scale:
-            continue
-        left, top = max(0, x - radius), max(0, y - radius)
-        region = np.s_[top:y+h+radius, left:x+w+radius]
-        near = cv2.dilate((labels[region] == idx).astype(np.uint8), kernel)
-        ys, xs = np.nonzero((near > 0) & (yellow[region] > 0))
-        if len(xs) < max(6 * scale**2, 0.5 * area):
-            continue
-        rim_x, rim_y = left + xs.mean(), top + ys.mean()
-        if hypot(rim_x - cx, rim_y - cy) <= 3 * scale:
-            candidates.append((float((rim_x + cx) / 2), float((rim_y + cy) / 2)))
-    return candidates[0] if len(candidates) == 1 else None
-
-
-def detect_player_arrow(rgb: np.ndarray, exclude: MarkerCandidate | None = None) -> tuple[float, float] | None:
-    mask = yellow_mask(rgb, include_marker_edges=False)
-    scale = max(rgb.shape[1] / 479.0, 0.5)
-    player = _bright_player_core(rgb, mask, scale, exclude)
-    if player is not None:
-        return player
-
-    def find_best(candidate_mask: np.ndarray) -> tuple[float, float] | None:
-        contours, _ = cv2.findContours(
-            candidate_mask,
-            cv2.RETR_EXTERNAL,
-            cv2.CHAIN_APPROX_SIMPLE,
-        )
-        best: tuple[float, tuple[float, float]] | None = None
-        for contour in contours:
-            area = cv2.contourArea(contour)
-            x, y, width, height = cv2.boundingRect(contour)
-            if not (5 * scale <= width <= 24 * scale and 5 * scale <= height <= 24 * scale):
-                continue
-            if area > 280 * scale * scale:
-                continue
-            moments = cv2.moments(contour)
-            if not moments["m00"]:
-                continue
-            center = (moments["m10"] / moments["m00"], moments["m01"] / moments["m00"])
-            if exclude and hypot(center[0] - exclude.x, center[1] - exclude.y) < 20 * scale:
-                continue
-            perimeter = cv2.arcLength(contour, True)
-            vertices = len(cv2.approxPolyDP(contour, 0.08 * perimeter, True))
-            fill = area / max(width * height, 1)
-            triangle_score = 2.0 if 3 <= vertices <= 5 else 0.0
-            score = triangle_score + min(area / (90 * scale * scale), 1.5) + fill
-            if best is None or score > best[0]:
-                best = (score, center)
-        return best[1] if best else None
-
-    player = find_best(mask)
-    if player is not None:
-        return player
-
-    # A blue vehicle icon can split the yellow arrow outline into two short
-    # strokes. Merge only vertically close strokes after normal detection fails.
-    kernel_width = max(2, round(3 * scale))
-    kernel_height = max(3, round(4 * scale))
-    merged = cv2.morphologyEx(
-        mask,
-        cv2.MORPH_CLOSE,
-        np.ones((kernel_height, kernel_width), np.uint8),
-    )
-    return find_best(merged)
 
 
 def _regular_line_spacing(gray: np.ndarray) -> float | None:

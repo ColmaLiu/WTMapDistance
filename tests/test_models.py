@@ -2,15 +2,8 @@ from __future__ import annotations
 
 import json
 
-import pytest
-
 from wtmd.config import ConfigStore
-from wtmd.models import AppConfig, distance_from_normalized, format_distance
-
-
-def test_distance_from_normalized_uses_each_map_axis() -> None:
-    distance = distance_from_normalized((0.1, 0.2), (0.4, 0.6), 2000, 1000)
-    assert distance == pytest.approx(721.1102550927978)
+from wtmd.models import AppConfig, format_distance
 
 
 def test_distance_formatting() -> None:

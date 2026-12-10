@@ -80,17 +80,6 @@ class DistanceResult:
     marker_xy: tuple[float, float]
 
 
-def distance_from_normalized(
-    player_xy: tuple[float, float],
-    marker_xy: tuple[float, float],
-    map_width_m: float,
-    map_height_m: float,
-) -> float:
-    dx = (marker_xy[0] - player_xy[0]) * map_width_m
-    dy = (marker_xy[1] - player_xy[1]) * map_height_m
-    return hypot(dx, dy)
-
-
 def distance_from_pixels(
     player_xy: tuple[float, float],
     marker_xy: tuple[float, float],
