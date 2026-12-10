@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
+from .game_map import same_map_geometry
 from .map_registration import MapRegistration
 from .measurement import map_unavailable_message
 from .minimap_locator import MiniMapLocator, same_minimap_view
@@ -64,7 +65,7 @@ def prepare_event(
     for delay, frame in after.items():
         current_map = (frame.sample.telemetry or {}).get("map")
         if (frame.geometry != before.geometry
-                or (before_map and current_map and before_map != current_map)):
+                or (before_map and current_map and not same_map_geometry(before_map, current_map))):
             continue
         try:
             current = locate_frame(locator, frame)

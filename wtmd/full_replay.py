@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from .game_map import load_recorded_map
+from .game_map import load_recorded_map, same_map_geometry
 from .map_registration import MapRegistration
 from .minimap_locator import same_minimap_view
 from .replay_io import read_client_frame
@@ -19,7 +19,7 @@ class _Reference:
 
 
 def _same_view(reference, box, full_size, snap, transform):
-    return (full_size == reference.full_size and snap.get("map") == reference.telemetry.get("map")
+    return (full_size == reference.full_size and same_map_geometry(snap.get("map"), reference.telemetry.get("map"))
             and snap.get("map_image_sha256") == reference.telemetry.get("map_image_sha256")
             and same_minimap_view(reference.box, reference.transform, box, transform))
 

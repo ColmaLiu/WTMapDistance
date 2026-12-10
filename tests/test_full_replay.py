@@ -150,6 +150,26 @@ def test_v2_full_recording_auto_selects_full_frames_and_scores_client_coordinate
     assert not list(folder.glob("*.png"))
 
 
+def test_v2_drone_replay_projects_same_frame_ground_vehicle(tmp_path):
+    folder = _v2_full_recording(tmp_path)
+    (folder / "labels.json").unlink()
+    path = folder / "trace.json"
+    trace = json.loads(path.read_text(encoding="utf-8"))
+    for key, entry in trace["files"].items():
+        snap = entry["telemetry"]
+        snap["map"]["hud_type"] = 1 if key == "baseline" else 2
+        snap.update(player_object_type="aircraft", ground_vehicle_status="confirmed_candidate",
+                    ground_vehicle_xy=[0.625, 0.5], ground_vehicle_candidates=[
+                        {"type": "ground_model", "icon": "IFV", "color": "#fac81e", "x": 0.625, "y": 0.5}])
+    path.write_text(json.dumps(trace), encoding="utf-8")
+    report = analyze_event(folder, locator=_Locator(), registration_cache=_Registrar())
+    result = report["measurement"]
+    assert report["outcome"] == "measured" and result["player_status"] == "ground_candidate_8111"
+    assert result["player_client_xy"] == [400, 260]
+    assert result["distance_m"] == pytest.approx(20, abs=1)
+    assert result["controlled_player_distance_m"] == pytest.approx(80, abs=1)
+
+
 @pytest.mark.parametrize(("patch", "error"), [
     ({"shape": [519, 640, 3]}, "尺寸与清单不一致"),
     ({"shape": None}, "完整画面尺寸"),

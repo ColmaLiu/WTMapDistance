@@ -38,7 +38,7 @@ python -m wtmd.replay ".\recordings" --full-frames --report full-frame-results.j
 python -m wtmd.replay ".\recordings\一局的目录" --vehicle-view event-000001=ground --vehicle-view event-000002=air --report results.json
 ```
 
-地面视角标注只补充载具身份，坐标仍取自该帧的 8111 快照。身份未知时报告将结果标为 `unverified_distance`。飞行视角缺少独立确认的本人地面载具坐标时，地面 `distance_m` 为空。离线字段 `controlled_player_distance_m` 可单独核对当前受控对象到黄标的地图平距。
+地面视角标注只补充载具身份，坐标仍取自该帧的 8111 快照。缺少载具类型且未标注时报告将结果标为 `unverified_distance`。带有地面跟踪数据的飞行帧会校验 `ground_vehicle_status`、`ground_vehicle_xy` 和同帧的 `ground_vehicle_candidates`。确认成功时，`distance_m` 是地面载具到黄标的距离，`player_status` 为 `ground_candidate_8111`。无法确认时地面距离为空，`player_message` 给出原因。离线字段 `controlled_player_distance_m` 单独列出当前受控对象到黄标的地图平距。
 
 ## 如何读结果
 

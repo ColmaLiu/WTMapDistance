@@ -141,24 +141,69 @@ def _map_info(raw) -> dict:
     return info
 
 
-def _player(raw):
+def same_map_geometry(first, second):
+    """HUD mode can change when the driver takes control of a scout drone."""
+    return isinstance(first, dict) and isinstance(second, dict) and all(
+        first.get(key) == second.get(key)
+        for key in ("map_generation", "map_min", "map_max", "grid_steps", "grid_size", "grid_zero")
+    )
+
+
+GROUND_VEHICLE_COLOR = "#fac81e"
+
+
+def _object_xy(row):
+    xy = [row.get("x"), row.get("y")]
+    return xy if _pair(xy) and all(0 <= value <= 1 for value in xy) else None
+
+
+def _object_icon(row):
+    icon = row.get("icon")
+    return icon.strip() if isinstance(icon, str) else ""
+
+
+def ground_vehicle_candidate(row):
+    """Return only the recorded fields of a matching non-Player ground object."""
+    if not isinstance(row, dict):
+        return None
+    kind = row.get("type")
+    if not isinstance(kind, str) or kind.strip().casefold() != "ground_model":
+        return None
+    icon = _object_icon(row)
+    if icon.casefold() == "player":
+        return None
+    color = row.get("color")
+    if color is None:
+        if row.get("color[]") != [250, 200, 30]:
+            return None
+    elif not isinstance(color, str) or color.strip().lower() != GROUND_VEHICLE_COLOR:
+        return None
+    xy = _object_xy(row)
+    if xy is None:
+        return None
+    return {"type": "ground_model", "icon": icon, "color": GROUND_VEHICLE_COLOR,
+            "x": xy[0], "y": xy[1]}
+
+
+def _map_objects(raw):
     if isinstance(raw, dict):
         if raw.get("valid") is False:
             raise _Unavailable("objects_unavailable")
         raw = raw.get("objects")
     if not isinstance(raw, list):
         raise _Unavailable("bad_objects")
-    found = [o for o in raw if isinstance(o, dict) and str(o.get("icon", "")).casefold() == "player"]
+    found = [o for o in raw if isinstance(o, dict) and _object_icon(o).casefold() == "player"]
+    candidates = [candidate for obj in raw if (candidate := ground_vehicle_candidate(obj)) is not None]
     if len(found) == 1:
-        xy = [found[0].get("x"), found[0].get("y")]
-        if _pair(xy) and all(0 <= v <= 1 for v in xy):
+        xy = _object_xy(found[0])
+        if xy is not None:
             # The type belongs to the unique local object. Map-wide hud_type
             # cannot distinguish a tank from its scout drone.
             kind = found[0].get("type")
-            if not isinstance(kind, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,48}", kind):
-                kind = None
-            return xy, kind
-    return None, None
+            kind = kind.strip().lower() if isinstance(kind, str) else None
+            kind = kind if kind and re.fullmatch(r"[a-z0-9_]{1,48}", kind) else None
+            return xy, kind, candidates
+    return None, None, candidates
 
 
 def _decode_image(data: bytes, formats: tuple[str, ...]) -> Image.Image:
@@ -242,6 +287,11 @@ class _MapImage:
     rgb: np.ndarray
 
 
+def _unavailable_sample(status):
+    return {"status": status, "player_xy": None, "player_object_type": None,
+            "ground_vehicle_xy": None, "ground_vehicle_status": "no_player", "ground_vehicle_candidates": []}
+
+
 class GameMapSampler:
     """Read-only snapshots of recent 8111 samples. No requests before start()."""
 
@@ -257,6 +307,7 @@ class GameMapSampler:
         self._images: deque[_MapImage] = deque(maxlen=2)
         self._thread: Thread | None = None
         self._geometry = None
+        self._ground_anchor: tuple[list, float] | None = None
         self._digest = None
         self._image_status = "pending"
         self._image_failure = None
@@ -282,9 +333,9 @@ class GameMapSampler:
                 if completed <= at:
                     age = round((at - observed) * 1000)
                     if age > 1500:
-                        return {"status": "stale", "age_ms": age}
+                        return {**_unavailable_sample("stale"), "age_ms": age}
                     return {**deepcopy(sample), "age_ms": age}
-        return {"status": "pending"}
+        return _unavailable_sample("pending")
 
     def _image_for(self, snapshot: dict | None) -> _MapImage | None:
         digest = _image_digest(snapshot)
@@ -292,7 +343,7 @@ class GameMapSampler:
             return None
         with self._lock:
             return next((image for image in reversed(self._images)
-                         if image.digest == digest and image.geometry == snapshot.get("map")), None)
+                         if image.digest == digest and same_map_geometry(image.geometry, snapshot.get("map"))), None)
 
     def map_image(self, snapshot: dict | None) -> np.ndarray | None:
         """Get the read-only RGB map associated with a timestamped snapshot."""
@@ -329,6 +380,32 @@ class GameMapSampler:
     def _read_info(self):
         return _map_info(self._client.json("/map_info.json"))
 
+    def _ground_vehicle(self, player, kind, candidates, observed, info):
+        if player is None or kind not in ("ground_model", "aircraft"):
+            self._ground_anchor = None
+            return None, "no_player" if player is None else "unknown_vehicle"
+        if kind == "ground_model":
+            self._ground_anchor = (player, observed)
+            return player, "controlled_ground"
+
+        if self._ground_anchor and not 0 <= observed - self._ground_anchor[1] <= 1.5:
+            self._ground_anchor = None
+        if not candidates:
+            return None, "no_candidate"
+        if len(candidates) != 1:
+            return None, "ambiguous_candidates"
+        if self._ground_anchor is None:
+            return None, "no_ground_anchor"
+
+        previous, then = self._ground_anchor
+        point = [candidates[0]["x"], candidates[0]["y"]]
+        dx, dy = ((new - old) * (high - low) for new, old, low, high in
+                  zip(point, previous, info["map_min"], info["map_max"]))
+        if math.hypot(dx, dy) > 10.0 + 45.0 * (observed - then):
+            return None, "discontinuous"
+        self._ground_anchor = (point, observed)
+        return point, "confirmed_candidate"
+
     def _poll(self):
         try:
             # The last successful post-request map check is also the first
@@ -339,22 +416,28 @@ class GameMapSampler:
             start = time.monotonic()
             player_error = None
             try:
-                player, kind = _player(self._client.json("/map_obj.json"))
+                player, kind, candidates = _map_objects(self._client.json("/map_obj.json"))
             except _Unavailable as exc:
-                player, kind = None, None
+                player, kind, candidates = None, None, []
                 player_error = str(exc)
             end = time.monotonic()
             # The map check below is a different request on the same connection.
             objects_request = dict(self._client.diagnostics)
             if self._stop.is_set():
                 return
-            if self._read_info() != info:
+            current_info = self._read_info()
+            if not same_map_geometry(current_info, info):
                 raise _Unavailable("map_changed")
-            if info != self._geometry:
-                self._reset_map(info)
+            if not same_map_geometry(current_info, self._geometry):
+                self._reset_map(current_info)
+            else:
+                self._geometry = current_info
             observed = (start + end) / 2
+            ground_xy, ground_status = self._ground_vehicle(player, kind, candidates, observed, current_info)
             sample = {"status": "ok" if player is not None else "no_player",
-                      "map": info, "player_xy": player, "player_object_type": kind,
+                      "map": current_info, "player_xy": player, "player_object_type": kind,
+                      "ground_vehicle_candidates": candidates,
+                      "ground_vehicle_xy": ground_xy, "ground_vehicle_status": ground_status,
                       "request_ms": round((end - start) * 1000),
                       "map_image_sha256": self._digest, "map_image_status": self._image_status}
             if player_error is not None:
@@ -365,7 +448,8 @@ class GameMapSampler:
         except _Unavailable as exc:
             self._reset_map(None)
             observed = time.monotonic()
-            sample = {"status": str(exc), "request_diagnostics": dict(self._client.diagnostics)}
+            sample = _unavailable_sample(str(exc))
+            sample["request_diagnostics"] = dict(self._client.diagnostics)
         with self._lock:
             self._history.append((time.monotonic(), observed, sample))
         if (self._geometry and not self._digest
@@ -374,6 +458,7 @@ class GameMapSampler:
 
     def _reset_map(self, info):
         self._geometry = info
+        self._ground_anchor = None
         self._digest = None
         self._image_status = "pending"
         self._image_failure = None
@@ -388,8 +473,12 @@ class GameMapSampler:
             image_request = dict(self._client.diagnostics)
             if self._stop.is_set():
                 return
-            if self._read_info() != self._geometry:
-                raise _Unavailable("map_changed")
+            try:
+                if not same_map_geometry(self._read_info(), self._geometry):
+                    raise _Unavailable("map_changed")
+            except _Unavailable:
+                self._reset_map(None)
+                raise
             pixels = _decode_image(data, ("PNG", "JPEG"))
             encoded = BytesIO()
             pixels.save(encoded, format="PNG", compress_level=3)

@@ -45,6 +45,41 @@ def test_map_pose_and_scale_follow_the_registered_axes(monkeypatch, map_sample):
     assert result["distance_m"] == pytest.approx(100)
 
 
+@pytest.fixture
+def drone_sample(map_sample, monkeypatch):
+    fit = MapRegistration((20, 10), (100, 200), 24, 0.25)
+    monkeypatch.setattr(m.MapRegistrar, "register", lambda *args: fit)
+    map_sample.update(player_object_type="aircraft", ground_vehicle_status="confirmed_candidate",
+                      ground_vehicle_xy=[0.62, 0.4], ground_vehicle_candidates=[
+                          {"type": "ground_model", "icon": "IFV", "color": "#fac81e", "x": 0.62, "y": 0.4}])
+    return map_sample
+
+
+def test_airborne_measurement_uses_the_current_ground_origin(drone_sample):
+    marker = MarkerCandidate(82, 100, 20, 20, 200, 4)
+    result = m.measure_marker(frame, marker, telemetry=drone_sample, map_rgb=frame)
+    assert result["player_status"] == "ground_candidate_8111"
+    assert result["player_xy"] == (82, 90) and result["distance_m"] == pytest.approx(20)
+    assert "controlled_player_distance_m" not in result
+
+
+@pytest.mark.parametrize("changes,hint", [
+    ({"ground_vehicle_status": "no_candidate"}, "缺少本人地面载具候选"),
+    ({"ground_vehicle_status": "ambiguous_candidates"}, "多个"),
+    ({"ground_vehicle_status": "no_ground_anchor"}, "切回地面载具"),
+    ({"ground_vehicle_status": "discontinuous"}, "不连续"),
+    ({"ground_vehicle_candidates": []}, "不一致"),
+    ({"ground_vehicle_xy": [.5, .25]}, "不一致"),
+    ({"age_ms": 651}, "已过期"),
+])
+def test_unconfirmed_airborne_measurement_returns_a_hint_without_distance(drone_sample, changes, hint):
+    drone_sample.update(changes)
+    result = m.measure_marker(frame, MarkerCandidate(82, 100, 20, 20, 200, 4),
+                              telemetry=drone_sample, map_rgb=frame)
+    assert result["player_xy"] is None and result["distance_m"] is None
+    assert hint in result["player_message"]
+
+
 @pytest.mark.parametrize("sample,reason,message", [
     ({"status": "connection_error", "age_ms": 118}, "connection_error", "8111 接口连接失败"),
     ({"status": "no_player", "player_status": "connection_error", "request_ms": 0},

@@ -61,7 +61,8 @@ class TestGameMap(unittest.TestCase):
                     sampler = gm.GameMapSampler(Path(root), transport=gm._PythonMapTransport())
                     # Windows Python may quantize monotonic time to 15.6 ms.
                     before = time.monotonic() - 0.05
-                    self.assertEqual(sampler.snapshot(before), {"status": "pending"})
+                    self.assertEqual(sampler.snapshot(before)["status"], "pending")
+                    self.assertIsNone(sampler.snapshot(before)["ground_vehicle_xy"])
                     sampler._poll()
                     sampler._poll()
                     now = time.monotonic()
@@ -69,6 +70,9 @@ class TestGameMap(unittest.TestCase):
                     self.assertEqual(snap["status"], "ok")
                     self.assertEqual(snap["player_xy"], [0.3, 0.4])
                     self.assertEqual(snap["player_object_type"], "ground_model")
+                    self.assertEqual(snap["ground_vehicle_xy"], [0.3, 0.4])
+                    self.assertEqual(snap["ground_vehicle_status"], "controlled_ground")
+                    self.assertEqual(snap["ground_vehicle_candidates"], [])
                     self.assertEqual(snap["map"]["grid_steps"], [200, 250])
                     self.assertNotIn("redacted", repr(snap))
                     self.assertNotIn("0.12345", repr(snap))
@@ -83,6 +87,21 @@ class TestGameMap(unittest.TestCase):
                     self.assertEqual(len(client_ports), 1)
                     self.assertEqual(sampler.snapshot(before)["status"], "pending")
                     self.assertEqual(sampler.snapshot(now + 4)["status"], "stale")
+                    self.assertIsNone(sampler.snapshot(now + 4)["ground_vehicle_xy"])
+                    aircraft = dict(OBJECTS[0], type="aircraft", x=0.9, y=0.7)
+                    mother = dict(OBJECTS[1], type="ground_model", color="#FAC81E", x=0.301, y=0.401)
+                    routes["/map_obj.json"] = json.dumps([aircraft, mother]).encode()
+                    routes["/map_info.json"] = json.dumps(dict(INFO, hud_type=2)).encode()
+                    sampler._poll()
+                    air = sampler.snapshot(time.monotonic())
+                    self.assertEqual(air["player_xy"], [0.9, 0.7])
+                    self.assertEqual(air["map"]["hud_type"], 2)
+                    self.assertEqual(air["ground_vehicle_status"], "confirmed_candidate")
+                    self.assertEqual(air["ground_vehicle_xy"], [0.301, 0.401])
+                    self.assertEqual(air["ground_vehicle_candidates"], [
+                        {"type": "ground_model", "icon": "HeavyTank", "color": "#fac81e", "x": 0.301, "y": 0.401}
+                    ])
+                    self.assertIs(sampler.map_image(snap), sampler.map_image(air))
                     routes["/map_obj.json"] = b"[]"
                     sampler._poll()
                     self.assertEqual(sampler.snapshot(time.monotonic())["status"], "no_player")
@@ -95,6 +114,8 @@ class TestGameMap(unittest.TestCase):
                         self.assertEqual(missing["status"], "no_player")
                         self.assertIsNone(missing["player_xy"])
                         self.assertIsNone(missing["player_object_type"])
+                        self.assertIsNone(missing["ground_vehicle_xy"])
+                        self.assertEqual(missing["ground_vehicle_status"], "no_player")
                         self.assertEqual(missing["player_status"], reason)
                         request = missing["request_diagnostics"]
                         self.assertEqual(request["endpoint"], "/map_obj.json")
@@ -114,7 +135,7 @@ class TestGameMap(unittest.TestCase):
 
     def test_mid_poll_map_change(self):
         sampler = gm.GameMapSampler()
-        with patch.object(sampler._client, "json", side_effect=[INFO, OBJECTS, dict(INFO, hud_type=2)]):
+        with patch.object(sampler._client, "json", side_effect=[INFO, OBJECTS, dict(INFO, map_generation=2)]):
             sampler._poll()
         self.assertEqual(sampler.snapshot(time.monotonic())["status"], "map_changed")
 
@@ -179,11 +200,11 @@ class TestGameMap(unittest.TestCase):
         for data in [[], OBJECTS * 2, [{"icon": "Player", "x": True, "y": 0.5}],
                      [{"icon": "Player", "x": 0.0, "y": float("nan")}],
                      [{"icon": "Player", "x": -0.5, "y": 1.0}], [{"color": "yellow", "x": 0, "y": 0}]]:
-            self.assertEqual(gm._player(data), (None, None))
-        self.assertEqual(gm._player([{"icon": "PLAYER", "x": 0.0, "y": 1.0}]), ([0.0, 1.0], None))
+            self.assertEqual(gm._map_objects(data), (None, None, []))
+        self.assertEqual(gm._map_objects([{"icon": "PLAYER", "x": 0.0, "y": 1.0}]), ([0.0, 1.0], None, []))
         aircraft = dict(OBJECTS[0], type="aircraft")
-        self.assertEqual(gm._player({"objects": [aircraft]}), ([0.3, 0.4], "aircraft"))
-        self.assertEqual(gm._player([OBJECTS[0], aircraft]), (None, None))
+        self.assertEqual(gm._map_objects({"objects": [aircraft]}), ([0.3, 0.4], "aircraft", []))
+        self.assertEqual(gm._map_objects([OBJECTS[0], aircraft]), (None, None, []))
 
     def test_stale_keep_alive_socket_reconnects_on_get(self):
         with patch.object(gm, "HTTPConnection") as factory:

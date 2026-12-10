@@ -9,6 +9,7 @@ from math import hypot, sqrt
 import numpy as np
 
 from .detection import detect_marker_candidates, select_new_marker
+from .game_map import ground_vehicle_candidate
 from .map_registration import MapRegistrar
 from .models import MarkerCandidate
 
@@ -164,13 +165,37 @@ def _project_player(telemetry, fit):
     return fit.project(normalized), None, None
 
 
-def _ground_player(telemetry, replay_vehicle_view, projection):
+_AIR_GROUND_PROBLEMS = {
+    "no_candidate": "当前帧缺少本人地面载具候选",
+    "ambiguous_candidates": "当前帧有多个本人地面载具候选",
+    "no_ground_anchor": "缺少最近确认的地面载具位置，请切回地面载具后再试",
+    "discontinuous": "地面载具候选位置与上一确认位置不连续",
+}
+
+
+def _airborne_ground_player(telemetry, fit):
+    status = telemetry.get("ground_vehicle_status")
+    if status != "confirmed_candidate":
+        detail = _AIR_GROUND_PROBLEMS.get(status) if isinstance(status, str) else None
+        return None, "air_vehicle", detail or "飞行视角下未确认本人地面载具位置"
+    xy = _pair(telemetry.get("ground_vehicle_xy"))
+    candidates = telemetry.get("ground_vehicle_candidates")
+    if xy is not None and isinstance(candidates, list) and len(candidates) == 1:
+        candidate = ground_vehicle_candidate(candidates[0])
+        if candidate is not None and (candidate["x"], candidate["y"]) == xy:
+            return fit.project(xy), "ground_candidate_8111", "8111 已确认的本人地面载具（飞行视角）"
+    return None, "air_vehicle", "本帧候选与已确认坐标不一致，未确认本人地面载具位置"
+
+
+def _ground_player(telemetry, replay_vehicle_view, projection, fit):
     kind = telemetry.get("player_object_type")
     kind = kind.casefold() if isinstance(kind, str) else None
-    if replay_vehicle_view == "air" or kind == "aircraft":
-        return None, "air_vehicle", "当前为飞行载具，地面载具位置不可用"
+    if replay_vehicle_view == "air" and kind != "aircraft":
+        return None, "air_vehicle", "飞行视角下未确认本人地面载具位置"
     if projection[0] is None:
         return projection
+    if kind == "aircraft":
+        return _airborne_ground_player(telemetry, fit)
     if kind == "ground_model":
         status, message = "ground_8111", "8111 地面载具位置"
     elif replay_vehicle_view and "player_object_type" not in telemetry:
@@ -199,7 +224,7 @@ def measure_marker(image: np.ndarray, marker: MarkerCandidate, *,
     if replay_vehicle_view not in (None, "unknown", "ground", "air"):
         raise ValueError("回放载具视角应为 ground、air 或 unknown")
     projection = _project_player(telemetry, fit)
-    player, player_status, player_message = _ground_player(telemetry, replay_vehicle_view, projection)
+    player, player_status, player_message = _ground_player(telemetry, replay_vehicle_view, projection, fit)
 
     if axes is not None:
         scale = ScaleReading(meters_per_pixel=sqrt(axes[0] * axes[1]), source="8111 地图边界与底图配准",
@@ -207,12 +232,12 @@ def measure_marker(image: np.ndarray, marker: MarkerCandidate, *,
     else:
         scale = ScaleReading()
 
-    controlled_xy = projection[0]
-    controlled_distance = None
-    if controlled_xy is not None and axes is not None:
-        controlled_distance = hypot((marker.x - controlled_xy[0]) * axes[0],
-                                    (marker.y - controlled_xy[1]) * axes[1])
-    distance = controlled_distance if player is not None else None
+    def distance_from(point):
+        if point is None or axes is None:
+            return None
+        return hypot((marker.x - point[0]) * axes[0], (marker.y - point[1]) * axes[1])
+
+    distance = distance_from(player)
     result = {
         "marker_xy": [marker.x, marker.y], "player_xy": player, "distance_m": distance,
         "player_source": player_message if player is not None else None,
@@ -221,6 +246,8 @@ def measure_marker(image: np.ndarray, marker: MarkerCandidate, *,
         "scale": asdict(scale), "registration": asdict(fit) if fit else None,
         "telemetry_age_ms": age if usable else None,
     }
-    if replay_vehicle_view is not None and player_status == "air_vehicle":
-        result["controlled_player_distance_m"] = controlled_distance
+    kind = telemetry.get("player_object_type")
+    if replay_vehicle_view is not None and (replay_vehicle_view == "air"
+                                            or isinstance(kind, str) and kind.casefold() == "aircraft"):
+        result["controlled_player_distance_m"] = distance_from(projection[0])
     return result

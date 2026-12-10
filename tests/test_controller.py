@@ -41,6 +41,24 @@ def test_missing_baseline_does_not_use_a_post_trigger_screenshot(controller, mon
     assert messages == ["baseline_capture"] and not controller._busy
 
 
+def test_drone_mark_without_confirmed_ground_position_shows_reason(controller, monkeypatch):
+    messages = []
+    monkeypatch.setattr(controller.overlay, "show_message", lambda text, *_: messages.append(text))
+    monkeypatch.setattr(controller._registrar, "register", lambda *_: MapRegistration((0, 0), (100, 100), 24, .2))
+    snap = {"status": "ok", "age_ms": 15, "map_image_sha256": "a" * 64,
+            "map": {"map_min": [0, 0], "map_max": [1000, 1000]},
+            "player_object_type": "aircraft", "player_xy": [.6, .8],
+            "ground_vehicle_status": "no_ground_anchor", "ground_vehicle_xy": None}
+    frame = np.zeros((100, 100, 3), np.uint8)
+    controller.window.set_distance(1700)
+    controller.window.begin_measurement("等待黄标出现")
+    result = controller._calculate(frame, MarkerCandidate(25, 50, 15, 15, 180, 4), snap, frame)
+    assert result is None and controller.window.distance_value.text() == "—"
+    assert "切回地面载具" in controller.window.player_status.text()
+    assert messages == [controller.window.detection_status.text()]
+    assert messages[0] == controller.window.player_status.text()
+
+
 def test_listener_failure_clears_last_distance_and_retry_restores_instructions(controller, monkeypatch):
     window = controller.window
     window.set_distance(126.33)
