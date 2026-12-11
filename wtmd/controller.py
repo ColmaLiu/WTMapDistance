@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import datetime
 from math import hypot
+from threading import Event
 from time import monotonic
 import traceback
 
@@ -20,16 +21,16 @@ from .detection import (
     YELLOW_HSV_LOWER,
     YELLOW_HSV_UPPER,
     annotate_detection,
-    detect_marker_candidates,
     yellow_mask,
 )
 from .game_capture import GameScreen, NoNewFrame, Unavailable, WindowAPI
 from .game_map import GameMapSampler
 from .hotkey import HotkeyListener, hotkey_to_qt_sequence, validate_hotkey
-from .live_minimap import LiveFrame, MapLocationError, MarkerScan, crop, locate_frame
+from .live_minimap import (LiveFrame, MapLocationError, MarkerScan, analyze_preview,
+                           prepare_map_cache)
 from .map_registration import MapRegistrar
 from .main_window import MainWindow
-from .measurement import LIVE_POST_DEADLINE_MS, LIVE_POST_DELAYS_MS, measure_marker
+from .measurement import LIVE_POST_DEADLINE_MS, LIVE_POST_DELAYS_MS
 from .minimap_locator import MiniMapLocator
 from .models import (
     AppConfig,
@@ -72,6 +73,10 @@ class ApplicationController(QObject):
         self._registrar = MapRegistrar()
         self._locator = MiniMapLocator()
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wtmd-minimap")
+        self._map_preparation = None
+        self._map_preparation_cancelled = Event()
+        self._map_preparation_context = None
+        self._next_map_preparation_at = 0.0
         self._closing = False
         self._work_ready.connect(self._deliver_work, Qt.ConnectionType.QueuedConnection)
         self._trigger_at: float | None = None
@@ -261,6 +266,7 @@ class ApplicationController(QObject):
             self._game_screen = None
 
     def _cancel_capture(self, reason: str) -> None:
+        self._cancel_map_preparation()
         if self._busy:
             self.window.set_detection_status(reason)
         self._generation += 1
@@ -280,6 +286,7 @@ class ApplicationController(QObject):
             return
         live = self.window.current_config()
         if live.game_only and not is_war_thunder_foreground():
+            self._cancel_map_preparation()
             self._release_game_capture()
             self._baseline = self._previous_baseline = self._baseline_region = None
             return
@@ -290,8 +297,46 @@ class ApplicationController(QObject):
             self._baseline = self._preview_frame = frame
             self._baseline_region = settings
             self._preview_settings = self._baseline_region
+            self._prepare_map(frame, live.capture_settings)
         elif self._baseline and monotonic() - self._baseline.sample.end > 0.6:
             self._baseline = self._previous_baseline = self._baseline_region = None
+            self._cancel_map_preparation()
+
+    def _cancel_map_preparation(self) -> None:
+        self._map_preparation_cancelled.set()
+        if self._map_preparation is not None:
+            self._map_preparation.cancel()
+        self._map_preparation_context = None
+        self._next_map_preparation_at = 0.0
+
+    def _prepare_map(self, frame: LiveFrame, settings: tuple) -> None:
+        snapshot = frame.sample.telemetry or {}
+        age = snapshot.get("age_ms")
+        if (frame.basemap_rgb is None or not snapshot.get("map_image_sha256")
+                or snapshot.get("status") not in ("ok", "no_player")
+                or type(age) not in (int, float) or not 0 <= age <= 1500):
+            self._cancel_map_preparation()
+            return
+        context = (settings, frame.geometry, frame.sample.rgb.shape,
+                   snapshot["map_image_sha256"], snapshot.get("map"))
+        job = self._map_preparation
+        if job is not None and not job.done():
+            if context != self._map_preparation_context:
+                self._cancel_map_preparation()
+            return
+        now = monotonic()
+        if context == self._map_preparation_context and now < self._next_map_preparation_at:
+            return
+        if job is not None and not job.cancelled() and job.exception() is not None:
+            self._log(f"地图缓存准备失败：{job.exception()}")
+        self._map_preparation_context = context
+        self._next_map_preparation_at = now + 2.0
+        self._map_preparation_cancelled = Event()
+        # One queued job at most. The same worker also owns measurement and map
+        # tests, so these mutable caches are never accessed concurrently.
+        self._map_preparation = self._worker.submit(
+            prepare_map_cache, self._locator, self._registrar, frame, self._map_preparation_cancelled,
+        )
 
     def _on_hotkey(self, trigger_monotonic: float | None = None) -> None:
         trigger_monotonic = monotonic() if trigger_monotonic is None else trigger_monotonic
@@ -303,6 +348,8 @@ class ApplicationController(QObject):
         live = self.window.current_config()
         if live.game_only and not is_war_thunder_foreground():
             return
+        if self._map_preparation is not None:
+            self._map_preparation.cancel()  # Prioritize the keypress over any preparation not yet running.
         self.overlay.dismiss()
         self.window.begin_measurement("等待黄标出现")
         if self._baseline and self._baseline.sample.end >= trigger_monotonic:
@@ -533,14 +580,6 @@ class ApplicationController(QObject):
 
     def _resume_after_writes(self, _future):
         self._busy = False
-
-    def _calculate(
-        self, frame: np.ndarray, marker: MarkerCandidate, telemetry: dict | None = None,
-        map_rgb: np.ndarray | None = None,
-    ) -> DistanceResult | None:
-        measurement = measure_marker(frame, marker, telemetry=telemetry, map_rgb=map_rgb,
-                                     registration_cache=self._registrar)
-        return self._measurement_result(measurement)
 
     def _measurement_result(self, measurement):
         player_message = measurement.get("player_message") or "8111 地面载具位置不可用"
@@ -815,14 +854,15 @@ class ApplicationController(QObject):
         self._debug_event("preview_frame", cached=cached, age_ms=round(1000 * age, 2))
         self._debug_evidence()
         self._busy = True
-        future = self._worker.submit(locate_frame, self._locator, frame)
-        self._when_ready(self._generation, future,
-                         lambda result: self._preview_ready(result, frame))
+        if self._map_preparation is not None:
+            self._map_preparation.cancel()
+        future = self._worker.submit(analyze_preview, self._locator, self._registrar, frame)
+        self._when_ready(self._generation, future, self._preview_ready)
 
-    def _preview_ready(self, future, frame: LiveFrame) -> None:
+    def _preview_ready(self, future) -> None:
         self._busy = False
         try:
-            self._analyze_preview(future.result(), frame)
+            self._analyze_preview(*future.result())
         except MapLocationError as exc:
             self._fail(str(exc), stage="minimap_location")
         except Exception as exc:
@@ -831,10 +871,8 @@ class ApplicationController(QObject):
         finally:
             self._debug_session = None
 
-    def _analyze_preview(self, region, frame: LiveFrame) -> None:
-        sample = crop(frame, region)
+    def _analyze_preview(self, region, sample, candidates, measurement) -> None:
         self.window.show_preview(sample.rgb)
-        candidates = detect_marker_candidates(sample.rgb)
         if self._debug_session:
             self._debug_event("minimap_location", source=region.source, rect=region.rect,
                               registration=asdict(region.registration))
@@ -842,7 +880,7 @@ class ApplicationController(QObject):
         if not candidates:
             self._fail("当前地图中未识别到黄色候选", stage="candidate_selection")
             return
-        result = self._calculate(sample.rgb, candidates[0], sample.telemetry, frame.basemap_rgb)
+        result = self._measurement_result(measurement)
         if result:
             self.window.show_preview(sample.rgb, result)
             self._show_result(result, preview=True)

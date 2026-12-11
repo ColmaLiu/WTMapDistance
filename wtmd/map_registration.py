@@ -98,21 +98,25 @@ class MapRegistrar:
         self._fit = None
         self._anchors = []
 
-    def register(self, roi_rgb: np.ndarray, basemap_rgb: np.ndarray | None,
-                 map_key: str) -> MapRegistration | None:
-        if not map_key or min(roi_rgb.shape[:2]) < 32:
-            return None
+    def prepare(self, basemap_rgb: np.ndarray | None, map_key: str) -> bool:
+        """Cache terrain features; the projection is fitted on a measurement's own frame."""
+        if not map_key:
+            return False
         if map_key != self._key:
             self._fit = None
             self._anchors = []
             if basemap_rgb is None or min(basemap_rgb.shape[:2]) < 32:
                 self._key = None
-                return None
+                return False
             base = _gray_preview(basemap_rgb)
             self._base_points, self._base_descriptors = self._sift.detectAndCompute(base, None)
             self._base_shape = base.shape
             self._key = map_key
-        if self._base_descriptors is None or len(self._base_descriptors) < 16:
+        return self._base_descriptors is not None and len(self._base_descriptors) >= 16
+
+    def register(self, roi_rgb: np.ndarray, basemap_rgb: np.ndarray | None,
+                 map_key: str) -> MapRegistration | None:
+        if min(roi_rgb.shape[:2]) < 32 or not self.prepare(basemap_rgb, map_key):
             return None
 
         hud = _gray_preview(roi_rgb)

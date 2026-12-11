@@ -1,8 +1,13 @@
+from threading import Event
+
 import cv2
 import numpy as np
 import pytest
 
+from wtmd.live_minimap import LiveFrame, prepare_map_cache
 from wtmd.map_registration import MapRegistrar
+from wtmd.minimap_locator import MiniMapLocator
+from wtmd.models import Sample
 
 
 def terrain(seed):
@@ -43,3 +48,25 @@ def test_reject_rotated_or_small_repeated_terrain_patch():
     masked = np.zeros_like(base)
     masked[100:165, 200:320] = base[100:165, 200:320]
     assert registrar.register(masked, None, "north-up map") is None
+
+
+def test_background_map_preparation_matches_cold_registration_on_selected_frame():
+    base = terrain(29)
+    scene = cv2.resize(base, (450, 360), interpolation=cv2.INTER_AREA)
+    baseline = (scene[46:321, 83:423] * .68).astype(np.uint8)
+    full = np.full((540, 800, 3), 35, np.uint8)
+    full[120:395, 300:640] = baseline
+    # This small visual shift still passes the cached terrain-anchor checks.
+    # Fitting the baseline during preparation would therefore bias the result.
+    selected = cv2.warpAffine(baseline, np.float32([[1, 0, .125], [0, 1, 0]]), (340, 275))
+    frame = LiveFrame(Sample(1, 1, full, {"map_image_sha256": "map"}), "game", base)
+    prepared = MapRegistrar()
+    assert prepare_map_cache(MiniMapLocator(), prepared, frame, Event())
+    warmed_fit = prepared.register(selected, base, "map")
+    cold_fit = MapRegistrar().register(selected, base, "map")
+    assert warmed_fit is not None and cold_fit is not None
+    assert warmed_fit.origin_xy == pytest.approx(cold_fit.origin_xy, abs=1e-7)
+    assert warmed_fit.size_px == pytest.approx(cold_fit.size_px, abs=1e-7)
+    assert warmed_fit.project((.4, .6)) == pytest.approx(cold_fit.project((.4, .6)), abs=1e-7)
+    assert warmed_fit.meters_per_pixel((3000, 4000)) == pytest.approx(
+        cold_fit.meters_per_pixel((3000, 4000)), abs=1e-7)

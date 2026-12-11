@@ -58,6 +58,31 @@ def crop(frame: LiveFrame, region: LocatedMap) -> Sample:
     return replace(frame.sample, rgb=np.ascontiguousarray(frame.sample.rgb[y:y+h, x:x+w]))
 
 
+def prepare_map_cache(locator, registrar, frame: LiveFrame, cancelled) -> bool:
+    """Prepare terrain caches without requiring a player or a squad marker."""
+    if cancelled.is_set():
+        return False
+    try:
+        region = locate_frame(locator, frame)
+    except MapLocationError:
+        return False  # Loading screens and hidden minimaps will be tried again.
+    if cancelled.is_set():
+        return False
+    return registrar.prepare(frame.basemap_rgb, region.map_key)
+
+
+def analyze_preview(locator, registrar, frame: LiveFrame):
+    """Keep all access to the shared terrain caches on the vision worker."""
+    region = locate_frame(locator, frame)
+    sample = crop(frame, region)
+    candidates = detect_marker_candidates(sample.rgb)
+    measurement = None
+    if candidates:
+        measurement = measure_marker(sample.rgb, candidates[0], telemetry=sample.telemetry,
+                                     map_rgb=frame.basemap_rgb, registration_cache=registrar)
+    return region, sample, candidates, measurement
+
+
 @dataclass
 class ScannedFrame:
     sample: Sample

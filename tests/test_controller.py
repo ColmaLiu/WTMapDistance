@@ -1,5 +1,7 @@
 import os
 from concurrent.futures import Future
+from dataclasses import replace
+from threading import Event, get_ident
 from time import monotonic, sleep
 from types import SimpleNamespace
 
@@ -43,21 +45,51 @@ def test_missing_baseline_does_not_use_a_post_trigger_screenshot(controller, mon
     assert messages == ["baseline_capture"] and not controller._busy
 
 
-def test_drone_mark_without_confirmed_ground_position_shows_reason(controller, monkeypatch):
+@pytest.mark.parametrize("vehicle", ["ground_model", "aircraft"])
+def test_map_test_uses_worker_caches_and_requires_confirmed_ground_position(controller, monkeypatch, vehicle):
     messages = []
+    cache_threads = []
+    main_thread = get_ident()
+    fit = MapRegistration((0, 0), (100, 100), 24, .2)
+
+    def locate(*_):
+        cache_threads.append(get_ident())
+        controller._locator.registration = fit
+        return (0, 0, 100, 100)
+
+    def register(*_):
+        cache_threads.append(get_ident())
+        return fit
+
     monkeypatch.setattr(controller.overlay, "show_message", lambda text, *_: messages.append(text))
-    monkeypatch.setattr(controller._registrar, "register", lambda *_: MapRegistration((0, 0), (100, 100), 24, .2))
+    monkeypatch.setattr(controller._locator, "locate", locate)
+    monkeypatch.setattr(controller._registrar, "register", register)
+    monkeypatch.setattr(module, "is_war_thunder_foreground", lambda: True)
     snap = {"status": "ok", "age_ms": 15, "map_image_sha256": "a" * 64,
             "map": {"map_min": [0, 0], "map_max": [1000, 1000]},
-            "player_object_type": "aircraft", "player_xy": [.6, .8],
+            "player_object_type": vehicle, "player_xy": [.6, .8],
             "ground_vehicle_status": "no_ground_anchor", "ground_vehicle_xy": None}
     frame = np.zeros((100, 100, 3), np.uint8)
+    captured = module.LiveFrame(module.Sample(1, 1, frame, snap), "game", frame)
+    monkeypatch.setattr(controller, "_capture", lambda *_: captured)
+    marker = MarkerCandidate(25, 50, 15, 15, 180, 4)
+
+    def candidates(_):
+        cache_threads.append(get_ident())
+        return [marker]
+
+    monkeypatch.setattr(live_minimap, "detect_marker_candidates", candidates)
     controller.window.set_distance(1700)
-    controller.window.begin_measurement("等待黄标出现")
-    result = controller._calculate(frame, MarkerCandidate(25, 50, 15, 15, 180, 4), snap, frame)
-    assert result is None and controller.window.distance_value.text() == "—"
-    assert "切回地面载具" in controller.window.detection_status.text()
-    assert messages == [controller.window.detection_status.text()]
+    controller.window.testRequested.emit()
+    until_idle(controller)
+    if vehicle == "aircraft":
+        assert controller.window.distance_value.text() == "—"
+        assert "切回地面载具" in controller.window.detection_status.text()
+        assert messages == [controller.window.detection_status.text()]
+    else:
+        assert controller.window.distance_value.text() == "461"
+        assert messages == ["标记距离 461 m"]
+    assert len(cache_threads) == 3 and len(set(cache_threads)) == 1 and main_thread not in cache_threads
 
 
 def test_listener_failure_clears_last_distance_and_retry_restores_instructions(controller, monkeypatch):
@@ -328,3 +360,187 @@ def test_hotkey_queued_behind_capture_uses_prior_native_frame(controller, monkey
     controller._update_baseline()
     controller._on_hotkey(now)
     assert controller._busy and controller._baseline.sample.end == now-.15
+
+
+@pytest.fixture
+def preparation(controller, monkeypatch):
+    pixels = np.full((90, 120, 3), 96, np.uint8)
+    snap = {"status": "no_player", "age_ms": 20, "map_image_sha256": "a" * 64,
+            "map": {"map_min": [0, 0], "map_max": [1000, 1000]}}
+    frame = module.LiveFrame(module.Sample(99.9, 99.9, pixels, snap), "game", pixels)
+    state = SimpleNamespace(now=100., foreground=True, frame=frame, calls=[])
+    fit = MapRegistration((0, 0), (80, 70), 24, .2)
+
+    def locate(image, base, key):
+        state.calls.append(("locate", get_ident(), key))
+        controller._locator.registration = fit
+        return (10, 10, 80, 70)
+
+    def prepare(base, key):
+        assert base is pixels
+        state.calls.append(("prepare", get_ident(), key))
+        return True
+
+    monkeypatch.setattr(module, "monotonic", lambda: state.now)
+    monkeypatch.setattr(module, "is_war_thunder_foreground", lambda: state.foreground)
+    monkeypatch.setattr(controller, "_capture", lambda *_: state.frame)
+    monkeypatch.setattr(controller._locator, "locate", locate)
+    monkeypatch.setattr(controller._registrar, "prepare", prepare)
+    monkeypatch.setattr(controller._registrar, "register", lambda *_: pytest.fail("preparation fitted a baseline"))
+    return state
+
+
+def test_first_baseline_prepares_without_player_or_marker_and_preserves_ui(controller, preparation, monkeypatch):
+    controller.window.set_distance(127)
+    controller.window.settings.debug_enabled.setChecked(True)
+    before = controller.window.detection_status.text()
+    monkeypatch.setattr(controller, "_log", lambda *_: pytest.fail("preparation changed the log"))
+    monkeypatch.setattr(controller, "_start_debug_session", lambda *_: pytest.fail("preparation started a trace"))
+    monkeypatch.setattr(controller.overlay, "show_message", lambda *_: pytest.fail("preparation displayed a result"))
+    controller._update_baseline()
+    assert controller._map_preparation.result(timeout=3)
+    assert not controller._busy and controller._debug_session is None
+    assert controller.window.distance_value.text() == "127"
+    assert controller.window.detection_status.text() == before
+    assert [call[0] for call in preparation.calls] == ["locate", "prepare"]
+    assert len({call[1] for call in preparation.calls}) == 1
+    assert all(call[1] != get_ident() for call in preparation.calls)
+
+
+def test_preparation_has_one_inflight_job_and_periodic_current_frame_validation(controller, preparation, monkeypatch):
+    entered, release = Event(), Event()
+    locate = controller._locator.locate
+
+    def blocked_locate(*args):
+        assert args[0] is preparation.frame.sample.rgb
+        entered.set()
+        assert release.wait(3)
+        return locate(*args)
+
+    monkeypatch.setattr(controller._locator, "locate", blocked_locate)
+    controller._update_baseline()
+    job = controller._map_preparation
+    try:
+        assert entered.wait(3)
+        for _ in range(5):
+            controller._update_baseline()
+            assert controller._map_preparation is job
+        assert not controller._busy
+    finally:
+        release.set()
+    assert job.result(timeout=3)
+    preparation.now += 1.9
+    controller._update_baseline()
+    assert controller._map_preparation is job
+    preparation.now += .2
+    preparation.frame = replace(preparation.frame, sample=replace(
+        preparation.frame.sample, rgb=np.full_like(preparation.frame.sample.rgb, 130)))
+    controller._update_baseline()
+    assert controller._map_preparation is not job and controller._map_preparation.result(timeout=3)
+    assert [call[0] for call in preparation.calls] == ["locate", "prepare", "locate", "prepare"]
+
+
+@pytest.mark.parametrize("failure", ["location", "map_features"])
+def test_preparation_retries_normal_failures_without_reporting_measurement(controller, preparation, monkeypatch, failure):
+    cache = controller._locator if failure == "location" else controller._registrar
+    name = "locate" if failure == "location" else "prepare"
+    original = getattr(cache, name)
+    monkeypatch.setattr(cache, name, lambda *_: None)
+    monkeypatch.setattr(controller, "_log", lambda *_: pytest.fail("normal preparation failure was logged"))
+    controller._update_baseline()
+    job = controller._map_preparation
+    assert not job.result(timeout=3)
+    controller._update_baseline()
+    assert controller._map_preparation is job
+    monkeypatch.setattr(cache, name, original)
+    preparation.now += 2.1
+    controller._update_baseline()
+    assert controller._map_preparation is not job and controller._map_preparation.result(timeout=3)
+    assert not controller._busy and controller._debug_session is None
+
+
+@pytest.mark.parametrize("change", ["map", "window", "focus", "missing_map"])
+def test_cancelled_preparation_retries_on_current_game_context(controller, preparation, monkeypatch, change):
+    entered, release = Event(), Event()
+    locate = controller._locator.locate
+
+    def blocked_locate(*args):
+        entered.set()
+        assert release.wait(3)
+        return locate(*args)
+
+    monkeypatch.setattr(controller._locator, "locate", blocked_locate)
+    controller._update_baseline()
+    job = controller._map_preparation
+    token = controller._map_preparation_cancelled
+    original_frame = preparation.frame
+    try:
+        assert entered.wait(3)
+        if change == "map":
+            sample = replace(original_frame.sample, telemetry=dict(
+                original_frame.sample.telemetry, map_image_sha256="b" * 64))
+            preparation.frame = replace(original_frame, sample=sample)
+        elif change == "window":
+            preparation.frame = replace(original_frame, geometry="resized game")
+        elif change == "focus":
+            preparation.foreground = False
+        else:
+            preparation.frame = replace(original_frame, basemap_rgb=None)
+        controller._update_baseline()
+        assert token.is_set() and controller._map_preparation is job
+    finally:
+        release.set()
+    assert not job.result(timeout=3)
+    assert [call[0] for call in preparation.calls] == ["locate"]
+    preparation.foreground = True
+    if change == "missing_map":
+        preparation.frame = original_frame
+    controller._update_baseline()
+    assert controller._map_preparation is not job and controller._map_preparation.result(timeout=3)
+    assert preparation.calls[-1][2] == preparation.frame.sample.telemetry["map_image_sha256"]
+
+
+def test_hotkey_cancels_queued_preparation_before_starting_its_own_analysis(controller, preparation, monkeypatch):
+    entered, release = Event(), Event()
+
+    def occupy_worker():
+        entered.set()
+        assert release.wait(3)
+
+    blocker = controller._worker.submit(occupy_worker)
+    monkeypatch.setattr(module, "QTimer", SimpleNamespace(singleShot=lambda *_: None))
+    try:
+        assert entered.wait(3)
+        controller._update_baseline()
+        job = controller._map_preparation
+        controller._on_hotkey(preparation.now)
+        assert job.cancelled() and controller._busy
+        scan = controller._scan
+    finally:
+        release.set()
+    blocker.result(timeout=3)
+    assert isinstance(scan.result(timeout=3), MarkerScan)
+    assert [call[0] for call in preparation.calls] == ["locate"]
+    controller._cancel_capture("测试结束")
+
+
+def test_shutdown_cancels_running_preparation_before_map_features(controller, preparation, monkeypatch):
+    entered, release = Event(), Event()
+    locate = controller._locator.locate
+
+    def blocked_locate(*args):
+        entered.set()
+        assert release.wait(3)
+        return locate(*args)
+
+    monkeypatch.setattr(controller._locator, "locate", blocked_locate)
+    controller._update_baseline()
+    job = controller._map_preparation
+    try:
+        assert entered.wait(3)
+        controller.shutdown()
+        assert controller._closing and controller._map_preparation_cancelled.is_set()
+    finally:
+        release.set()
+    assert not job.result(timeout=3)
+    assert [call[0] for call in preparation.calls] == ["locate"]
