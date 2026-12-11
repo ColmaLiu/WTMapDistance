@@ -8,7 +8,7 @@ from time import monotonic
 import traceback
 
 import numpy as np
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QObject, QTimer, Qt, Signal
 from PySide6.QtWidgets import QApplication
 
 from .capture import capture_screen
@@ -26,10 +26,10 @@ from .detection import (
 from .game_capture import GameScreen, NoNewFrame, Unavailable, WindowAPI
 from .game_map import GameMapSampler
 from .hotkey import HotkeyListener, hotkey_to_qt_sequence, validate_hotkey
-from .live_minimap import LiveFrame, MapLocationError, crop, locate_frame, prepare_event
+from .live_minimap import LiveFrame, MapLocationError, MarkerScan, crop, locate_frame
 from .map_registration import MapRegistrar
 from .main_window import MainWindow
-from .measurement import LIVE_FINISH_DELAY_MS, LIVE_POST_DELAYS_MS, measure_marker, select_marker_frame
+from .measurement import LIVE_POST_DEADLINE_MS, LIVE_POST_DELAYS_MS, measure_marker
 from .minimap_locator import MiniMapLocator
 from .models import (
     AppConfig,
@@ -43,6 +43,8 @@ from .platform_win import foreground_process, is_war_thunder_foreground
 
 
 class ApplicationController(QObject):
+    _work_ready = Signal(int, object, object)
+
     def __init__(self, app: QApplication) -> None:
         super().__init__()
         self.app = app
@@ -70,13 +72,21 @@ class ApplicationController(QObject):
         self._registrar = MapRegistrar()
         self._locator = MiniMapLocator()
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wtmd-minimap")
+        self._closing = False
+        self._work_ready.connect(self._deliver_work, Qt.ConnectionType.QueuedConnection)
         self._trigger_at: float | None = None
         self._busy = False
         self._post_frames: dict[str, LiveFrame] = {}
+        self._scan = None
+        self._shown_result: DistanceResult | None = None
         self._monitoring = True
         self._debug_session: DebugSession | None = None
         self._debug_baseline_age_ms: float | None = None
         self._missing_baseline_reason = ""
+        self._debug_writes = {}
+        self._debug_write_timer = QTimer(self)
+        self._debug_write_timer.setInterval(200)
+        self._debug_write_timer.timeout.connect(self._collect_debug_writes)
 
         self.hotkey.activated.connect(self._on_hotkey)
         self.hotkey.failed.connect(self._hotkey_failed)
@@ -102,8 +112,10 @@ class ApplicationController(QObject):
             self._log(f"已启动。监听 {hotkey_display}，按键会原样传递给游戏。")
 
     def shutdown(self) -> None:
+        self._closing = True
         self._worker.shutdown(wait=False, cancel_futures=True)
         self._cancel_capture("程序退出")
+        self._collect_debug_writes(wait=True)
         self._stop_sampler()
         self._release_game_capture()
         self.baseline_timer.stop()
@@ -254,6 +266,8 @@ class ApplicationController(QObject):
         self._generation += 1
         self._baseline = self._previous_baseline = self._baseline_region = None
         self._post_frames.clear()
+        self._scan = None
+        self._shown_result = None
         self._busy = False
         self._event_config = None
         self._trigger_at = None
@@ -317,10 +331,11 @@ class ApplicationController(QObject):
         self._generation += 1
         generation = self._generation
         self._post_frames.clear()
+        if self._baseline is not None:
+            self._scan = self._worker.submit(MarkerScan, self._locator, self._registrar, self._baseline)
         elapsed = round(1000 * (monotonic() - trigger_monotonic))
         for delay in LIVE_POST_DELAYS_MS:
             QTimer.singleShot(max(0, delay - elapsed), lambda delay_ms=delay: self._capture_post_frame(delay_ms, generation))
-        QTimer.singleShot(max(0, LIVE_FINISH_DELAY_MS - elapsed), lambda: self._finish_hotkey_capture(generation))
 
     def _capture_post_frame(self, requested_delay_ms: int, generation: int) -> None:
         live = self._event_config
@@ -334,18 +349,47 @@ class ApplicationController(QObject):
             self._cancel_capture("截图期间游戏切到后台")
             return
         accepted = (frame is not None and self._trigger_at is not None
-                    and self._trigger_at <= frame.sample.start <= self._trigger_at + LIVE_FINISH_DELAY_MS / 1000)
+                    and self._trigger_at <= frame.sample.start <= self._trigger_at + LIVE_POST_DEADLINE_MS / 1000)
         reason = None if accepted else ("画面时间超出点标取样窗口" if frame is not None else
                                         self._capture_problem or "没有取得画面")
         if frame is not None:
             self._debug_input(f"after-{requested_delay_ms}ms", frame, accepted=accepted, reason=reason)
         if accepted:
-            self._post_frames[str(requested_delay_ms)] = frame
+            key = str(requested_delay_ms)
+            self._post_frames[key] = frame
+            scan = self._scan
+            if scan is not None:
+                job = self._worker.submit(lambda: scan.result().add(key, frame))
+                self._when_ready(generation, job, self._early_reading)
         elif self._debug_session:
             self._debug_event(
                 "post_frame_capture_failed",
                 requested_delay_ms=requested_delay_ms, reason=reason,
             )
+        if requested_delay_ms == LIVE_POST_DELAYS_MS[-1]:
+            self._finish_hotkey_capture(generation)
+
+    def _early_reading(self, future):
+        if self._event_config is None or self._shown_result is not None:
+            return
+        try:
+            reading = future.result()
+        except MapLocationError:
+            return  # Report the localization failure once all debug inputs have arrived.
+        except Exception as exc:
+            self._analysis_exception(exc)
+            self._reset_event()
+            return
+        if reading is None:
+            return
+        if self._event_config.game_only and not is_war_thunder_foreground():
+            self._cancel_capture("游戏已切到后台")
+            return
+        self._shown_result = self._display_reading(reading)
+        if self._debug_session:
+            self._debug_event("distance_shown_early", selected_delay_ms=int(reading.frame.detection.key))
+        else:
+            self._reset_event()
 
     def _finish_hotkey_capture(self, generation: int) -> None:
         if generation != self._generation or self._event_config is None:
@@ -362,24 +406,29 @@ class ApplicationController(QObject):
             self._fail(self._capture_problem or "黄标出现后截图失败", stage="post_capture")
             self._reset_event()
             return
-        self.window.set_detection_status("正在定位小地图")
-        future = self._worker.submit(
-            prepare_event, self._locator, self._baseline, self._post_frames.copy(),
-        )
+        if self._shown_result is None:
+            self.window.set_detection_status("正在识别黄标")
+        scan = self._scan
+        future = self._worker.submit(lambda: scan.result().finish())
         self._when_ready(generation, future, self._analyze_event)
 
     def _when_ready(self, generation, future, callback):
-        if generation != self._generation:
-            return
-        if not future.done():
-            QTimer.singleShot(20, lambda: self._when_ready(generation, future, callback))
-            return
-        callback(future)
+        def completed(done):
+            if not self._closing:
+                self._work_ready.emit(generation, done, callback)
+        future.add_done_callback(completed)
+
+    def _deliver_work(self, generation, future, callback):
+        if not self._closing and generation == self._generation:
+            callback(future)
 
     def _analyze_event(self, future) -> None:
+        if self._event_config is None:
+            return
         try:
             try:
-                region, baseline, post = future.result()
+                reading = future.result()
+                scan = self._scan.result()
             except MapLocationError as exc:
                 if self._debug_session:
                     self._debug_event(
@@ -396,77 +445,94 @@ class ApplicationController(QObject):
             if self._event_config.game_only and not is_war_thunder_foreground():
                 self._cancel_capture("游戏已切到后台")
                 return
-            self._debug_event("minimap_location", source=region.source, rect=region.rect,
-                              retained_delays=list(post))
-            self._persist_debug_frames(baseline.rgb, post)
-            before_candidates, observations, best = select_marker_frame(
-                baseline.rgb, ((key, sample.rgb) for key, sample in post.items())
-            )
+            result = self._shown_result
+            if reading and result is None and reading.measurement["distance_m"] is not None:
+                result = self._display_reading(reading)
             if self._debug_session:
-                for observation in observations:
+                self._debug_event("minimap_location", source=scan.region.source, rect=scan.region.rect,
+                                  retained_delays=list(scan.frames))
+                self._persist_debug_frames(scan)
+                for scanned in scan.frames.values():
+                    observation = scanned.detection
                     after_candidates = observation.candidates
                     candidate = observation.selected
-                    comparisons = self._candidate_comparisons(before_candidates, after_candidates)
+                    comparisons = self._candidate_comparisons(scan.before, after_candidates)
                     self._debug_event(
                         "candidate_comparison",
                         requested_delay_ms=int(observation.key),
-                        before_candidates=[asdict(item) for item in before_candidates],
+                        before_candidates=[asdict(item) for item in scan.before],
                         after_candidates=[asdict(item) for item in after_candidates],
                         comparisons=comparisons,
                         selected=asdict(candidate) if candidate else None,
                     )
-            if best is None or best.selected is None:
-                self.window.show_preview(next(reversed(post.values())).rgb)
+            if reading is None:
+                self.window.show_preview(next(reversed(scan.frames.values())).sample.rgb)
                 self._fail("未找到新增或移动的黄色感叹号", stage="candidate_selection")
                 return
-            sample = post[best.key]
-            marker, frame, delay_ms, after_candidates = best.selected, sample.rgb, int(best.key), best.candidates
+            best = reading.frame.detection
+            frame = reading.frame.sample.rgb
             if self._debug_session:
                 self._debug_event(
                     "marker_selected",
-                    requested_delay_ms=delay_ms,
-                    marker=asdict(marker),
-                    choice_count=sum(item.selected is not None for item in observations),
+                    requested_delay_ms=int(best.key),
+                    marker=asdict(best.selected),
+                    choice_count=sum(f.detection.selected is not None for f in scan.frames.values()),
                 )
-            result = self._calculate(frame, marker, sample.telemetry, self._post_frames[best.key].basemap_rgb)
-            self.window.show_preview(frame, result)
             if result is None:
+                self._display_reading(reading)  # Reports which 8111 input was unavailable.
                 return
-            self._show_result(result)
             if self._debug_session:
                 self._debug_save_image(
                     "selected-annotated",
-                    annotate_detection(frame, after_candidates, marker, result.player_xy),
+                    annotate_detection(frame, best.candidates, best.selected, result.player_xy),
                 )
                 self._debug_finalize(
                     "success",
                     format_distance(result.distance_m),
                     result=asdict(result),
-                    selected_delay_ms=delay_ms,
+                    selected_delay_ms=int(best.key),
                 )
         except Exception as exc:
-            if self._debug_session:
-                self._debug_event(
-                    "unhandled_exception",
-                    exception_type=type(exc).__name__,
-                    message=str(exc),
-                    traceback=traceback.format_exc(),
-                )
-                self._debug_finalize("exception", str(exc))
-            self._fail(f"识别流程异常: {exc}", stage="exception", finalize_debug=False)
+            self._analysis_exception(exc)
         finally:
             self._reset_event()
+
+    def _analysis_exception(self, exc):
+        self._debug_event("unhandled_exception", exception_type=type(exc).__name__,
+                          message=str(exc), traceback=traceback.format_exc())
+        self._debug_finalize("exception", str(exc))
+        self._fail(f"识别流程异常: {exc}", stage="exception", finalize_debug=False)
+
+    def _display_reading(self, reading):
+        result = self._measurement_result(reading.measurement)
+        self.window.show_preview(reading.frame.sample.rgb, result)
+        if result is not None:
+            self._show_result(result)
+        return result
 
     def _reset_event(self) -> None:
         if self._post_frames:
             self._baseline = self._preview_frame = next(reversed(self._post_frames.values()))
         self._post_frames.clear()
+        self._scan = None
+        self._shown_result = None
         self._busy = False
         self._event_config = None
         self._trigger_at = None
         self._debug_session = None
         self._debug_baseline_age_ms = None
         self._missing_baseline_reason = ""
+        # Each unfinished trace can still own five full-resolution RGB arrays.
+        # Under sustained disk pressure, finish this capture before accepting
+        # another one. The result is already on screen and Qt remains responsive.
+        self._collect_debug_writes()
+        if len(self._debug_writes) >= 3 and self.window.current_config().debug_enabled:
+            self._busy = True
+            self._log("正在写入连续点标的调试记录，写完最早一条后继续采样")
+            self._when_ready(self._generation, next(iter(self._debug_writes)), self._resume_after_writes)
+
+    def _resume_after_writes(self, _future):
+        self._busy = False
 
     def _calculate(
         self, frame: np.ndarray, marker: MarkerCandidate, telemetry: dict | None = None,
@@ -474,6 +540,9 @@ class ApplicationController(QObject):
     ) -> DistanceResult | None:
         measurement = measure_marker(frame, marker, telemetry=telemetry, map_rgb=map_rgb,
                                      registration_cache=self._registrar)
+        return self._measurement_result(measurement)
+
+    def _measurement_result(self, measurement):
         player_message = measurement.get("player_message") or "8111 地面载具位置不可用"
         if self._debug_session:
             self._debug_event("scale_measurements", **measurement["scale"])
@@ -505,10 +574,9 @@ class ApplicationController(QObject):
         self.window.set_distance(result.distance_m, preview=preview)
         self._log(f"{'地图测试 · ' if preview else ''}{text}（{result.source}）")
 
-    def _persist_debug_frames(self, baseline, post) -> None:
-        if self._debug_session is None:
-            return
-        before_candidates = detect_marker_candidates(baseline)
+    def _persist_debug_frames(self, scan) -> None:
+        baseline = scan.baseline.rgb
+        before_candidates = scan.before
         self._debug_save_rgb("baseline", baseline)
         self._debug_save_image("baseline-mask", yellow_mask(baseline))
         self._debug_save_image(
@@ -521,10 +589,11 @@ class ApplicationController(QObject):
             shape=list(baseline.shape),
             candidates=[asdict(item) for item in before_candidates],
         )
-        for delay_ms, sample in post.items():
+        for delay_ms, scanned in scan.frames.items():
+            sample = scanned.sample
             frame = sample.rgb
             key = f"after-{delay_ms}ms"
-            candidates = detect_marker_candidates(frame)
+            candidates = scanned.detection.candidates
             self._debug_save_rgb(key, frame)
             self._debug_save_image(f"{key}-mask", yellow_mask(frame))
             self._debug_save_image(
@@ -560,7 +629,7 @@ class ApplicationController(QObject):
 
     def _debug_evidence(self) -> None:
         session = self._debug_session
-        if session is None or self._sampler is None or "telemetry_evidence" in session.data:
+        if session is None or self._sampler is None or session.has_telemetry:
             return
         try:
             evidence = self._sampler.debug_evidence(session.origin - 2, monotonic(), session.origin)
@@ -605,18 +674,33 @@ class ApplicationController(QObject):
         if session is None:
             return
         try:
-            session.finalize(status, message, **details)
-            if session.data.get("write_errors"):
-                self._log(f"调试会话部分文件写入失败，请查看 {session.trace_path}")
+            future = session.finalize_async(status, message, **details)
+            self._debug_writes[future] = session.folder
+            self._debug_session = None
+            self._debug_write_timer.start()
         except Exception as exc:
             self._disable_debug_session(exc)
+
+    def _collect_debug_writes(self, wait=False) -> None:
+        for future, folder in tuple(self._debug_writes.items()):
+            if wait or future.done():
+                try:
+                    for path, problem in future.result().items():
+                        self._log(f"调试记录写入失败：{folder / path}（{problem}）")
+                except Exception as exc:
+                    self._log(f"调试记录写入失败：{folder}（{exc}）")
+                del self._debug_writes[future]
+        if not self._debug_writes:
+            self._debug_write_timer.stop()
 
     def _disable_debug_session(self, error: Exception) -> None:
         session = self._debug_session
         folder = session.folder if session else "未知目录"
-        self._debug_session = None
         if session is not None:
-            session.close_writer()
+            self._debug_session = None
+            future = session.finalize_async("exception", str(error))
+            self._debug_writes[future] = session.folder
+            self._debug_write_timer.start()
         self._log(f"调试记录写入失败: {error}（会话目录: {folder}）")
 
     def _start_debug_session(
@@ -669,10 +753,11 @@ class ApplicationController(QObject):
                         "marker_match_radius_px": MARKER_MATCH_RADIUS_PX,
                         "minimum_marker_score": MIN_MARKER_SCORE,
                         "capture_delays_ms": list(LIVE_POST_DELAYS_MS),
-                        "finish_delay_ms": LIVE_FINISH_DELAY_MS,
+                        "post_frame_deadline_ms": LIVE_POST_DEADLINE_MS,
                     },
                 },
                 started_monotonic=trigger_monotonic,
+                root=live.debug_directory,
                 session_kind=session_kind,
             )
             self._debug_map(session, telemetry)

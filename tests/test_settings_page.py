@@ -1,5 +1,6 @@
 from dataclasses import replace
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -7,9 +8,11 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QScrollArea
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QPushButton, QScrollArea
 
 from wtmd.models import AppConfig
+from wtmd.paths import debug_dir
 from wtmd.settings_page import SettingsPage
 from wtmd.window_theme import apply_window_theme
 
@@ -169,3 +172,54 @@ def test_debug_directory_button_has_its_own_row(page, width):
     assert button.x() == checkbox.x()
     assert button.y() - (checkbox.y() + checkbox.height()) >= 8
     assert checkbox.width() >= checkbox.sizeHint().width()
+
+
+def test_choose_open_and_restore_debug_directory(page, tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    custom = tmp_path / "本局 记录"
+    custom.mkdir()
+    selected = [str(custom), ""]
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_: selected.pop(0))
+    opened = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(Path(url.toLocalFile())) or True)
+    choose = next(b for b in page.findChildren(QPushButton) if b.text() == "选择目录")
+    browse = next(b for b in page.findChildren(QPushButton) if b.text() == "打开记录目录")
+    choose.click()
+    assert page.current_config().debug_directory == str(custom)
+    assert page.feedback_label.property("state") == "dirty"
+    assert list(custom.iterdir()) == []
+    browse.click()
+    assert opened == [custom]
+    page.set_feedback("设置已保存")
+    choose.click()  # Cancel in the directory picker preserves the saved choice and feedback.
+    assert page.current_config().debug_directory == str(custom)
+    assert page.feedback_label.property("state") == "success"
+    page.reset_debug_directory.click()
+    assert page.current_config().debug_directory == "" and not page.reset_debug_directory.isEnabled()
+    assert not debug_dir(create=False).exists()
+    browse.click()
+    assert opened[-1] == debug_dir(create=False) and opened[-1].is_dir()
+
+
+def test_unavailable_debug_directory_shows_error_and_keeps_previous_selection(page, tmp_path, monkeypatch):
+    original = tmp_path / "之前的目录"
+    original.mkdir()
+    page.apply_config(AppConfig(debug_directory=str(original)))
+    invalid = tmp_path / "已经变成普通文件"
+    invalid.write_text("", encoding="utf-8")
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_: str(invalid))
+    page._choose_debug_dir()
+    assert page.feedback_label.property("state") == "error"
+    assert page.current_config().debug_directory == str(original)
+    page.apply_config(AppConfig(debug_directory=str(invalid)))
+    page._open_debug_dir()
+    assert page.feedback_label.property("state") == "error"
+    assert "无法打开" in page.feedback_label.text()
+
+
+def test_failed_desktop_open_displays_chosen_path(page, tmp_path, monkeypatch):
+    page.apply_config(AppConfig(debug_directory=str(tmp_path)))
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda _: False)
+    page._open_debug_dir()
+    assert page.feedback_label.property("state") == "error"
+    assert str(tmp_path) in page.feedback_label.text()

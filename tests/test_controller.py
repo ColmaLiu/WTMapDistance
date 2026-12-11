@@ -1,4 +1,5 @@
 import os
+from concurrent.futures import Future
 from time import monotonic, sleep
 from types import SimpleNamespace
 
@@ -9,7 +10,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 
 from wtmd import controller as module
-from wtmd.live_minimap import prepare_event
+from wtmd import live_minimap
+from wtmd.live_minimap import MarkerScan
 from wtmd.map_registration import MapRegistration
 from wtmd.models import AppConfig, MarkerCandidate
 
@@ -120,14 +122,39 @@ def test_focus_loss_cancels_scheduled_work_and_forgets_baseline(controller, monk
     assert not controller._busy and not controller._post_frames and controller._baseline is None
 
 
+def test_cancelled_worker_cannot_display_a_previous_hotkey_result(controller):
+    job = Future()
+    shown = []
+    controller._when_ready(controller._generation, job, shown.append)
+    controller._cancel_capture("切出游戏")
+    job.set_result(object())
+    QApplication.processEvents()
+    assert not shown
+
+
+def test_slow_debug_disk_resumes_after_oldest_record_is_saved(controller, tmp_path):
+    controller.window.settings.debug_enabled.setChecked(True)
+    writes = [Future() for _ in range(3)]
+    controller._debug_writes.update({f: tmp_path for f in writes})
+    try:
+        controller._reset_event()
+        assert controller._busy
+        writes[0].set_result({})
+        until_idle(controller)
+        assert not writes[1].done() and not writes[2].done()
+    finally:
+        for f in writes:
+            if not f.done():
+                f.set_result({})
+        controller._collect_debug_writes(wait=True)
+
+
 def test_selected_frame_keeps_its_capture_time_map_and_player(controller, monkeypatch):
     pixels = np.zeros((100, 100, 3), np.uint8)
     roi = (15, 10, 80, 85)
     basemap = np.full((64, 64, 3), 42, np.uint8)
     controller._baseline = module.LiveFrame(module.Sample(9.8, 9.8, pixels, {"map_image_sha256": "test"}), "screen", basemap)
-    controller._event_config = AppConfig(restrict_to_game=False)
-    controller._trigger_at = 10.
-    controller._busy = True
+    controller._baseline_region = controller.window.current_config().capture_settings
     shots = [module.Sample(t, t, np.full_like(pixels, i + 1))
              for i, t in enumerate((9.99, 10.12, 10.35))]
     snapshots = []
@@ -141,7 +168,7 @@ def test_selected_frame_keeps_its_capture_time_map_and_player(controller, monkey
     target = object()
     controller._locator = SimpleNamespace(locate=lambda *args: roi, registration=MapRegistration((0, 0), (100, 100), 20, .2))
     class FakeGame:
-        config = controller._event_config
+        config = controller.window.current_config()
         def target(self):
             return target
         def grab(self, _):
@@ -151,24 +178,26 @@ def test_selected_frame_keeps_its_capture_time_map_and_player(controller, monkey
     controller._window_api, controller._game_screen = object(), FakeGame()
     controller._baseline.geometry = target
     monkeypatch.setattr(module, "is_war_thunder_foreground", lambda: True)
-    for delay in (55, 120, 350):
-        controller._capture_post_frame(delay, controller._generation)
-    assert snapshots == [9.99, 10.12, 10.35]
-    assert list(controller._post_frames) == ["120", "350"]
     marker = MarkerCandidate(70, 80, 20, 20, 200, 4)
-    item = SimpleNamespace(key="120", selected=marker, candidates=[marker])
-    monkeypatch.setattr(module, "select_marker_frame", lambda *_: ([], [item], item))
+    monkeypatch.setattr(live_minimap, "detect_marker_candidates",
+                        lambda img: [marker] if img[0,0,0] == 2 else [])
 
-    def measure(image, selected, *, telemetry, map_rgb, registration_cache):
+    def measure(image, selected, *, telemetry, map_rgb, registration_cache, **kwargs):
         assert np.all(image == 2) and image.shape == (85, 80, 3) and selected == marker
         assert telemetry["captured_at"] == 10.12 and map_rgb is basemap
         assert registration_cache is controller._registrar
         return {"distance_m": 100., "player_xy": [40., 40.], "marker_xy": [70., 80.],
                 "source": "8111", "scale": {"source": "8111"}}
 
-    monkeypatch.setattr(module, "measure_marker", measure)
+    monkeypatch.setattr(live_minimap, "measure_marker", measure)
     results = []
     monkeypatch.setattr(controller, "_show_result", results.append)
+    monkeypatch.setattr(module, "QTimer", SimpleNamespace(singleShot=lambda *_: None))
+    controller._on_hotkey(10.)
+    for delay in (55, 120, 350):
+        controller._capture_post_frame(delay, controller._generation)
+    assert snapshots == [9.99, 10.12, 10.35]
+    assert list(controller._post_frames) == ["120", "350"]
     controller._finish_hotkey_capture(controller._generation)
     until_idle(controller)
     assert len(results) == 1 and results[0].distance_m == 100
@@ -192,10 +221,12 @@ def test_locates_each_full_frame_and_skips_moved_or_zoomed_map():
                                 geometry, tex)
     frames = {str(i): shot(i) for i in range(1, 4)}
     frames["4"] = shot(4, "resized client")
-    region, baseline, after = prepare_event(Locator(), shot(0), frames)
-    assert list(after) == ["1"] and "8111" in region.source
-    assert np.array_equal(baseline.rgb, full[12:60, 10:60])
-    assert np.array_equal(after["1"].rgb, baseline.rgb)
+    scan = MarkerScan(Locator(), None, shot(0))
+    for key, frame in frames.items():
+        scan.add(key, frame)
+    assert list(scan.frames) == ["1"] and "8111" in scan.region.source
+    assert np.array_equal(scan.baseline.rgb, full[12:60, 10:60])
+    assert np.array_equal(scan.frames["1"].sample.rgb, scan.baseline.rgb)
 
 
 def test_preview_while_game_in_background_uses_last_game_frame(controller, monkeypatch):
@@ -224,11 +255,10 @@ def test_missing_map_reports_the_frame_telemetry_failure():
     sample = module.Sample(1., 1., np.zeros((30, 50, 3), np.uint8), {"status": "connection_error"})
     frame = module.LiveFrame(sample, "game")
     with pytest.raises(module.MapLocationError, match="8111.*连接失败"):
-        prepare_event(None, frame, {"120": frame})
+        MarkerScan(None, None, frame)
 
 
 def test_failed_localization_keeps_8111_diagnostics_in_hotkey_trace(controller, monkeypatch, tmp_path):
-    from wtmd.debug_trace import DebugSession
     from scripts.replay_debug import analyze_session
 
     now = monotonic()
@@ -238,7 +268,7 @@ def test_failed_localization_keeps_8111_diagnostics_in_hotkey_trace(controller, 
     controller._baseline.sample.start = controller._baseline.sample.end = now - .1
     controller.window.settings.debug_enabled.setChecked(True)
     controller._baseline_region = controller.window.current_config().capture_settings
-    monkeypatch.setattr(module, "DebugSession", lambda *args, **kw: DebugSession(*args, root=tmp_path, **kw))
+    controller.window.apply_config(AppConfig(debug_enabled=True, debug_directory=str(tmp_path)))
     monkeypatch.setattr(module, "is_war_thunder_foreground", lambda: True)
     monkeypatch.setattr(controller.overlay, "show_message", lambda *_: None)
     monkeypatch.setattr(controller, "_capture", lambda *_: module.LiveFrame(
@@ -248,6 +278,7 @@ def test_failed_localization_keeps_8111_diagnostics_in_hotkey_trace(controller, 
     controller._capture_post_frame(220, controller._generation)
     controller._finish_hotkey_capture(controller._generation)
     until_idle(controller)
+    controller._collect_debug_writes(wait=True)
     result = analyze_session(session.folder)
     assert result["outcome"] == "minimap_location_failed" and result["distance_m"] is None
     assert result["baseline_telemetry"] == telemetry
@@ -260,7 +291,6 @@ def test_failed_localization_keeps_8111_diagnostics_in_hotkey_trace(controller, 
 def test_debug_without_baseline_keeps_post_frame_and_telemetry(controller, monkeypatch, tmp_path):
     import gzip
     import json
-    from wtmd.debug_trace import DebugSession
 
     now = monotonic()
     rgb = np.full((12, 16, 3), (17, 87, 145), np.uint8)
@@ -268,7 +298,7 @@ def test_debug_without_baseline_keeps_post_frame_and_telemetry(controller, monke
     evidence = {"requests": [{"request_id": 1, "body_base64": "bnVsbA=="}], "samples": []}
     controller._sampler = SimpleNamespace(snapshot=lambda _: {"status": "no_player"},
                                           debug_evidence=lambda *_: evidence, stop=lambda: None)
-    monkeypatch.setattr(module, "DebugSession", lambda *args, **kw: DebugSession(*args, root=tmp_path, **kw))
+    controller.window.apply_config(AppConfig(debug_enabled=True, debug_directory=str(tmp_path)))
     monkeypatch.setattr(module, "is_war_thunder_foreground", lambda: True)
     monkeypatch.setattr(controller.overlay, "show_message", lambda *_: None)
     monkeypatch.setattr(controller, "_capture", lambda *_: module.LiveFrame(
@@ -277,6 +307,7 @@ def test_debug_without_baseline_keeps_post_frame_and_telemetry(controller, monke
     session = controller._debug_session
     controller._capture_post_frame(120, controller._generation)
     controller._finish_hotkey_capture(controller._generation)
+    controller._collect_debug_writes(wait=True)
     trace = json.loads(session.trace_path.read_text("utf-8"))
     assert trace["status"] == "failed" and trace["events"][-1]["details"]["failure_stage"] == "baseline_capture"
     assert set(trace["full_frames"]) == {"after-120ms"}

@@ -28,10 +28,13 @@ class AppConfig:
     debug_enabled: bool = False
     restrict_to_game: bool = True
     capture_method: str = "dxgi"
+    debug_directory: str = ""
 
     def __post_init__(self) -> None:
         if self.capture_method not in ("dxgi", "wgc"):
             self.capture_method = "dxgi"
+        if not isinstance(self.debug_directory, str):
+            self.debug_directory = ""
 
     @property
     def game_only(self) -> bool:
@@ -59,6 +62,7 @@ class AppConfig:
             debug_enabled=bool(values.get("debug_enabled", False)),
             restrict_to_game=bool(values.get("restrict_to_game", True)),
             capture_method=values.get("capture_method", "dxgi" if values.get("restrict_to_game", True) else "wgc"),
+            debug_directory=values.get("debug_directory", ""),
         )
 
 

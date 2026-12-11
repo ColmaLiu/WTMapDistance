@@ -16,7 +16,8 @@ from PIL import Image
 from wtmd.cli import configure_console
 from wtmd.detection import detect_marker_candidates
 from wtmd.game_map import load_recorded_map
-from wtmd.live_minimap import LiveFrame, MapLocationError, crop, locate_frame, prepare_event
+from wtmd.live_minimap import LiveFrame, MapLocationError, MarkerScan, crop, locate_frame
+from wtmd.map_registration import MapRegistrar
 from wtmd.minimap_locator import MiniMapLocator
 from wtmd.models import Sample
 from wtmd.measurement import ScaleReading, measure_marker, select_marker_frame
@@ -166,6 +167,7 @@ def _analyze_full_frames(folder, trace, vehicle_view):
         return dict(report, outcome="missing_input", reason="会话缺少可读取的按键后完整截图")
 
     locator = MiniMapLocator()
+    view = None if vehicle_view == "unknown" else vehicle_view
     try:
         if preview:
             region = locate_frame(locator, frames[first])
@@ -173,24 +175,28 @@ def _analyze_full_frames(folder, trace, vehicle_view):
             candidates = detect_marker_candidates(sample.rgb)
             marker = candidates[0] if candidates else None
             selected_key = first
+            if marker is not None:
+                result = measure_marker(sample.rgb, marker, telemetry=sample.telemetry,
+                                        map_rgb=frames[first].basemap_rgb, replay_vehicle_view=view)
             report["frames"] = [{"key": first, "candidates": [asdict(c) for c in candidates],
                                  "selected": asdict(marker) if marker else None}]
         else:
-            region, baseline, post = prepare_event(locator, frames[first], {key: frames[key] for key in post_keys})
-            before, observations, best = select_marker_frame(baseline.rgb, ((k, s.rgb) for k, s in post.items()))
-            report["baseline_candidates"] = [asdict(c) for c in before]
-            report["frames"] = [asdict(o) for o in observations]
-            marker = best.selected if best else None
-            if best is not None:
-                selected_key = best.key
-                sample = post[selected_key]
+            scan = MarkerScan(locator, MapRegistrar(), frames[first], view)
+            for key in post_keys:
+                scan.add(key[6:-2], frames[key])
+            reading = scan.finish()
+            region = scan.region
+            report["baseline_candidates"] = [asdict(c) for c in scan.before]
+            report["frames"] = [dict(asdict(f.detection), key=f"after-{k}ms") for k, f in scan.frames.items()]
+            marker = reading.frame.detection.selected if reading else None
+            if reading:
+                selected_key = f"after-{reading.frame.detection.key}ms"
+                result = reading.measurement
     except MapLocationError as exc:
         return dict(report, outcome="minimap_location_failed", reason=str(exc))
     report["minimap_rect"] = region.rect
     if marker is None:
         return dict(report, outcome="no_marker", reason="当前地图没有识别到黄色候选" if preview else "未找到新增或移动的黄色感叹号")
-    result = measure_marker(sample.rgb, marker, telemetry=sample.telemetry, map_rgb=frames[selected_key].basemap_rgb,
-                            replay_vehicle_view=None if vehicle_view == "unknown" else vehicle_view)
     report.update(selected_frame=selected_key, selected_marker=asdict(marker), measurement=result)
     report.update({k: result[k] for k in ("player_xy", "player_status", "scale", "distance_m")})
     if result["player_xy"] is None:

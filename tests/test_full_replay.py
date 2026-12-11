@@ -80,6 +80,47 @@ def test_full_frames_use_jpegs_verified_map_and_baseline_coordinates(tmp_path):
     assert measurement["player_status"] == "unverified_recording"
 
 
+@pytest.mark.parametrize("case", ["stable", "missing_slot", "overlap", "competing_marker", "no_early_player"])
+def test_live_freezes_only_a_confirmed_measurable_pair_before_a_higher_scoring_marker(tmp_path, case):
+    folder = _recording(tmp_path)
+    trace_path = folder / "trace.json"
+    trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    with Image.open(folder / "full/baseline.jpg") as baseline:
+        original = np.array(baseline)
+    early_keys = {"after-00", "after-01"}
+    if case == "missing_slot":
+        early_keys = {"after-00", "after-02"}
+        del trace["files"]["after-01"], trace["full_frames"]["after-01"]
+    for key, entry in trace["files"].items():
+        if not key.startswith("after-"):
+            continue
+        image = original.copy()
+        early = key in early_keys
+        center = (300, 180) if early else (440, 290)
+        cv2.circle(image, center, 9 if early else 13, (255, 220, 0), -1)
+        if case == "competing_marker" and key == "after-00":
+            cv2.circle(image, (370, 240), 8, (255, 220, 0), -1)
+        if case == "no_early_player" and early:
+            entry["telemetry"]["player_xy"] = None
+        entry["capture_ms"] = 110 if case == "overlap" and early else 0
+        Image.fromarray(image).save(folder / "full" / (key + ".jpg"), quality=90)
+    trace_path.write_text(json.dumps(trace), encoding="utf-8")
+
+    def analyze(mode):
+        return analyze_event(folder, mode, full_frames=True, locator=_Locator(),
+                             registration_cache=_Registrar(), vehicle_view="ground")
+
+    live, all_frames = analyze("live"), analyze("all")
+    assert all_frames["measurement"]["marker_client_xy"] == pytest.approx((440, 290), abs=1)
+    assert live["outcome"] == "measured"
+    if case == "stable":
+        assert live["confirmed_at_slot_ms"] == 220
+        assert live["measurement"]["marker_client_xy"] == pytest.approx((300, 180), abs=1)
+    else:
+        assert live["confirmed_at_slot_ms"] is None
+        assert live["selected_frame"] == all_frames["selected_frame"]
+
+
 @pytest.mark.parametrize("view,outcome,status", [
     ("ground", "measured", "ground_annotated"), ("air", "no_ground_player", "air_vehicle"),
 ])

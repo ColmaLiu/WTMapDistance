@@ -45,7 +45,8 @@ python -m wtmd.replay ".\recordings\一局的目录" --vehicle-view event-000001
 回放会统计每次事件中不同的小地图帧数，并核对同一批次里相隔至少三秒的连续静止事件。如果画面一直逐像素相同，批量评估会排除整组。只出现一次静止可以是真实的静止画面。报告用录像中该帧的 8111 地图边界和底图计算尺度。缺少必要数据时，该帧的距离为空。
 
 - `timing_ms` 列出源帧相对按键时间，`frames` 记录各按键后截图内的候选及该帧胜出者。默认 `--mode live` 从录制中为实时界面的 120、220、350、550 毫秒各匹配一帧，允许相差 55 毫秒。先尽量匹配所有时刻，再最小化总时间误差，同一帧只用一次。`live_slots` 显示实际匹配，缺少时为 null。任一时刻缺帧，此事件仍显示识别结果，但不计入默认评估。回放只能近似实时采样，不能复原当时没有抓到的画面。
-- `selected_frame` 是当前模式选择的帧。另跑一次 `python -m wtmd.replay ".\recordings" --mode all --report all-frames.json` 会在覆盖至约 720 毫秒的全部按键后截图里寻找黄标。若同一事件仅在 all 模式命中，可查看帧时间评估黄标是否出现得较晚。
+- `live` 模式逐个检查匹配的采样时刻。连续两次取样的时间互不重叠、此前出现的有效新候选都在当前黄标中心 3 像素范围内，且其中最高分帧有可用距离时，回放会固定该帧和距离。`confirmed_at_slot_ms` 给出满足条件时的计划采样时刻，实际截图偏移见 `timing_ms`。如果始终未能提前确认，该字段为 null，回放选用已匹配帧中分数最高的黄标。
+- `selected_frame` 是当前模式选择的帧。另跑一次 `python -m wtmd.replay ".\recordings" --mode all --report all-frames.json` 会在覆盖至约 720 毫秒的全部按键后截图里选择得分最高的黄标。若同一事件仅在 all 模式命中，可查看帧时间评估黄标是否出现得较晚。
 - `measurement` 给出选中帧的黄标、玩家位置、比例来源和游戏地图平面距离。`outcome` 指明在哪一步失去信息，如 `no_baseline`、`no_post`、`no_marker`、`no_player` 或 `no_scale`。没有比例仍可以检查黄标识别。
 - 在 `measurement` 中，`player_source` 说明 8111 本人坐标及载具身份的依据，`telemetry_age_ms` 是截图与接口观测的时差。`scale.meters_per_pixel_xy` 给出横纵两轴各自的米数比例。底图对齐成功时，`registration` 还包含定位依据的地形匹配点数和其中位像素残差。
 - `recorded_status=partial` 的残缺事件可单独检查。`eligible=false` 表示该事件不参加评估。例如快速连按截短了采集窗口，或者只有黑屏。截到了地图菜单或错误 HUD 也可能有正常颜色，机器无法仅靠这一检查发现，应留为未标注或标为 `unsure`。

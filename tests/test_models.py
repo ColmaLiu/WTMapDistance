@@ -17,6 +17,17 @@ def test_config_round_trip_and_defaults_for_missing_fields() -> None:
     assert AppConfig.from_dict(config.to_dict()) == config
 
 
+def test_debug_directory_is_an_optional_persisted_setting(tmp_path) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    for previous in ({"hotkey": "<alt>+w"}, {"hotkey": "<alt>+w", "debug_directory": None}):
+        store.path.write_text(json.dumps(previous), encoding="utf-8")
+        config = store.load()
+        assert config.debug_directory == "" and config.hotkey == "<alt>+w"
+    config.debug_directory = str(tmp_path / "战雷 记录")
+    store.save(config)
+    assert store.load() == config
+
+
 def test_config_store_keeps_user_preferences_when_loading_retired_fields(tmp_path) -> None:
     path = tmp_path / "config.json"
     store = ConfigStore(path)

@@ -23,7 +23,8 @@ from .capture_quality import FrameStats, StaticSequence
 from .full_replay import FullFrameReplay
 from .game_map import load_recorded_map
 from .map_registration import MapRegistrar
-from .measurement import LIVE_POST_DELAYS_MS, best_marker_frame, measure_marker, select_marker_frame
+from .measurement import (LIVE_POST_DEADLINE_MS, LIVE_POST_DELAYS_MS, best_marker_frame,
+                          confirmed_marker_pair, measure_marker, select_marker_frame)
 from .minimap_locator import MiniMapLocator
 from .replay_io import event_file, read_json_object, read_rgb_frame
 
@@ -93,6 +94,22 @@ def match_live_frames(offsets: dict[str, float]) -> dict[int, str | None]:
                     states[new_mask] = cost + delta, {**slots, delay: key}
     best_mask = max(states, key=lambda m: (m.bit_count(), -states[m][0]))
     return {delay: states[best_mask][1].get(delay) for delay in LIVE_POST_DELAYS_MS}
+
+
+def _live_choice(before, detections, slots, intervals, measure_frame):
+    seen = []
+    previous = None
+    for delay, key in slots.items():
+        current = detections.get(key)
+        if current is not None:
+            seen.append(current)
+            if (previous is not None and intervals[previous.key][1] < intervals[key][0]
+                    and confirmed_marker_pair(before, seen, previous, current)):
+                best = best_marker_frame(seen)
+                if measure_frame(best.key)["distance_m"] is not None:
+                    return best, delay
+        previous = current
+    return best_marker_frame(seen), None
 
 
 def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None,
@@ -204,6 +221,7 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None,
                 yield key, image
 
     by_key = {}
+    before = []
     observations = []
     if baseline is None:
         for _ in after_images():
@@ -212,41 +230,57 @@ def analyze_event(folder: Path, mode: str = "live", *, registration_cache=None,
     else:
         before, observations, best = select_marker_frame(baseline, after_images())
         report["baseline_candidates"] = [asdict(c) for c in before]
-        by_key = {obs.key: obs.selected for obs in observations}
+        by_key = {obs.key: obs for obs in observations}
         report["frames"] = [asdict(obs) for obs in observations]
         report["outcome"] = "no_marker" if by_key else "no_post"
-    if source:
+    if source or mode == "live":
         # The live hotkey captures its scheduled frames before localization.
         # If its nearest recorded counterpart is unusable, that slot stays empty.
         slots = match_live_frames({key: offsets[key] for key in post})
         slots = {delay: key if key in by_key else None for delay, key in slots.items()}
     else:
         slots = match_live_frames({key: offsets[key] for key in post if key not in report["black_frames"]})
-    report["live_slots"] = {str(delay): key for delay, key in slots.items()}
-    if observations:
-        if mode == "live":
-            best = best_marker_frame(obs for obs in observations if obs.key in slots.values())
-            if not any(slots.values()):
-                report["outcome"] = "no_live_frames"
-        report["selected_frame"] = best.key if best else None
+    measurements = {}
 
     def measure_frame(key: str) -> dict:
-        marker = by_key.get(key)
-        if marker is None:
+        if key in measurements:
+            return measurements[key]
+        observation = by_key.get(key)
+        if observation is None or observation.selected is None:
             return {}
-        if key == report["selected_frame"] and report["measurement"] is not None:
-            return report["measurement"]
         entry = post[key]
         snap = entry.get("telemetry")
         image = source.read(key, entry) if source else read_rgb_frame(folder, key, entry)
-        result = measure_marker(image, marker, telemetry=snap, map_rgb=load_recorded_map(folder, snap),
+        result = measure_marker(image, observation.selected, telemetry=snap, map_rgb=load_recorded_map(folder, snap),
                                 registration_cache=registration_cache, replay_vehicle_view=vehicle_view)
         if source:
             x, y, _, _ = source.frames[key]["crop_xywh"]
             for name in ("player", "marker"):
                 point = result.get(name + "_xy")
                 result[name + "_client_xy"] = [x + point[0], y + point[1]] if point is not None else None
+        measurements[key] = result
         return result
+
+    if mode == "live":
+        intervals = {}
+        for delay, key in slots.items():
+            if key is None:
+                continue
+            duration = _number(post[key].get("capture_ms", 0), f"{key}.capture_ms")
+            if duration < 0:
+                raise ValueError(f"{key}.capture_ms 不可为负数")
+            # The recorder timestamps the midpoint of each capture.
+            start = offsets[key] - duration / 2
+            if 0 <= start <= LIVE_POST_DEADLINE_MS:
+                intervals[key] = start, offsets[key] + duration / 2
+            else:
+                slots[delay] = None
+        best, report["confirmed_at_slot_ms"] = _live_choice(before, by_key, slots, intervals, measure_frame)
+        if observations and not any(slots.values()):
+            report["outcome"] = "no_live_frames"
+    report["live_slots"] = {str(delay): key for delay, key in slots.items()}
+    if observations:
+        report["selected_frame"] = best.key if best else None
 
     if report["selected_frame"] is not None:
         result = report["measurement"] = measure_frame(report["selected_frame"])

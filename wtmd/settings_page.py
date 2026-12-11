@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from tempfile import TemporaryFile
 
 from PySide6.QtCore import QSignalBlocker, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFormLayout, QFrame, QHBoxLayout,
-    QKeySequenceEdit, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
+    QKeySequenceEdit, QLabel, QLineEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from .hotkey import hotkey_to_qt_sequence, qt_sequence_to_hotkey
@@ -38,7 +39,7 @@ class SettingsPage(QWidget):
         section.setObjectName("settingsSection")
         basic = QFormLayout(section)
         basic.setContentsMargins(16, 14, 16, 14)
-        basic.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
+        basic.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         basic.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         basic.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         basic.setHorizontalSpacing(16)
@@ -68,9 +69,26 @@ class SettingsPage(QWidget):
         basic.setRowVisible(self.restrict_game, False)
         basic.addRow("提示显示器", self.screen_index)
         basic.addRow("调试记录", self.debug_enabled)
+        self.debug_directory = QLineEdit()
+        self.debug_directory.setReadOnly(True)
+        self.debug_directory.setAccessibleName("记录目录")
+        self.debug_directory.setPlaceholderText(str(debug_dir(create=False)))
+        self.debug_directory.setMinimumWidth(60)
+        choose_debug = QPushButton("选择目录")
+        choose_debug.clicked.connect(self._choose_debug_dir)
+        directory = QHBoxLayout()
+        directory.addWidget(self.debug_directory, 1)
+        directory.addWidget(choose_debug)
+        basic.addRow("记录目录", directory)
         open_debug = QPushButton("打开记录目录")
         open_debug.clicked.connect(self._open_debug_dir)
-        basic.setWidget(basic.rowCount(), QFormLayout.ItemRole.FieldRole, open_debug)
+        self.reset_debug_directory = QPushButton("恢复默认")
+        self.reset_debug_directory.clicked.connect(lambda: self._set_debug_directory(""))
+        directory_actions = QHBoxLayout()
+        directory_actions.addWidget(open_debug)
+        directory_actions.addWidget(self.reset_debug_directory)
+        directory_actions.addStretch()
+        basic.setLayout(basic.rowCount(), QFormLayout.ItemRole.FieldRole, directory_actions)
 
         sections.addStretch()
         scroll.setWidget(content)
@@ -143,6 +161,7 @@ class SettingsPage(QWidget):
             "screen_index": self._screen_preference,
             "restrict_to_game": self.restrict_game.isChecked(),
             "debug_enabled": self.debug_enabled.isChecked(),
+            "debug_directory": self.debug_directory.text(),
             "capture_method": self.capture_method.currentData(),
         }
 
@@ -159,6 +178,7 @@ class SettingsPage(QWidget):
             self.restrict_game.setChecked(config.restrict_to_game)
             self.capture_method.setCurrentIndex(self.capture_method.findData(config.capture_method))
             self.debug_enabled.setChecked(config.debug_enabled)
+            self._set_debug_directory(config.debug_directory)
             self._saved_form = self._form_values()
             self._feedback("", "idle")
         finally:
@@ -172,12 +192,32 @@ class SettingsPage(QWidget):
             changed["screen_index"] = max(0, self.screen_index.currentIndex())
         return replace(self._base, **changed)
 
+    def _set_debug_directory(self, directory: str) -> None:
+        self.debug_directory.setText(directory)
+        self.debug_directory.setToolTip(directory or self.debug_directory.placeholderText())
+        self.reset_debug_directory.setEnabled(bool(directory))
+        self._edited()
+
+    def _choose_debug_dir(self) -> None:
+        current = self.debug_directory.text() or self.debug_directory.placeholderText()
+        selected = QFileDialog.getExistingDirectory(self, "选择调试记录目录", current)
+        if not selected:
+            return
+        try:
+            path = debug_dir(selected, create=False)
+            with TemporaryFile(dir=path):
+                pass
+        except (OSError, ValueError) as exc:
+            self._feedback(f"无法写入所选记录目录：{exc}", "error")
+            return
+        self._set_debug_directory("" if path == debug_dir(create=False) else str(path))
+
     def _open_debug_dir(self) -> None:
         try:
-            path = debug_dir()
+            path = debug_dir(self.debug_directory.text())
             if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
                 self._feedback(f"请在文件资源管理器打开 {path}", "error")
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             self._feedback(f"无法打开调试记录目录：{exc}", "error")
 
     def _edited(self) -> None:

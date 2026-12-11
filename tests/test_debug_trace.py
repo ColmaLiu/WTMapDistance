@@ -3,11 +3,25 @@ from __future__ import annotations
 import json
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from wtmd.debug_trace import DebugSession
 from wtmd.live_minimap import LiveFrame
 from wtmd.models import Sample
+from wtmd.paths import debug_dir
+
+
+def test_debug_directory_can_be_resolved_before_disk_access(tmp_path, monkeypatch):
+    appdata = tmp_path / "AppData"
+    monkeypatch.setenv("LOCALAPPDATA", str(appdata))
+    default = debug_dir("", create=False)
+    custom = tmp_path / "其他磁盘" / "本局 记录"
+    assert default == appdata / "WTMapDistance" / "debug" and not appdata.exists()
+    assert debug_dir(str(custom), create=False) == custom and not custom.exists()
+    with pytest.raises(ValueError, match="绝对路径"):
+        debug_dir("relative", create=False)
+    assert debug_dir(custom) == custom and custom.is_dir() and not appdata.exists()
 
 
 def test_debug_session_writes_incremental_trace_images_and_index(tmp_path) -> None:
@@ -63,3 +77,59 @@ def test_writer_failure_is_visible_in_final_trace(monkeypatch, tmp_path):
     trace = json.loads(session.trace_path.read_text("utf-8"))
     assert trace["write_errors"] == {"full/preview.png": "写入失败"}
     assert trace["status"] == "failed" and trace["message"] == "无法定位小地图"
+
+
+def test_slow_encoder_does_not_block_events_or_finish_and_keeps_order(monkeypatch, tmp_path):
+    from threading import Event, get_ident
+    from wtmd import debug_trace
+
+    started, release = Event(), Event()
+    caller = get_ident()
+    write_full = debug_trace._write_full_png
+
+    def slow_write(path, rgb):
+        assert get_ident() != caller
+        started.set()
+        assert release.wait(5)
+        write_full(path, rgb)
+
+    monkeypatch.setattr(debug_trace, "_write_full_png", slow_write)
+    rgb = np.zeros((4, 8, 3), np.uint8)
+    session = DebugSession({}, root=tmp_path)
+    session.save_full_frame("preview", LiveFrame(Sample(1, 1, rgb), "game"))
+    try:
+        assert started.wait(5)
+        running = json.loads(session.trace_path.read_text("utf-8"))
+        assert running["status"] == "running" and running["events"][0]["stage"] == "session_started"
+        mask = np.full((4, 8), 42, np.uint8)
+        path = session.save_image("preview-mask", mask)
+        mask.fill(0)
+        session.event("mask_created")
+        session.save_telemetry({"requests": [], "samples": []})
+        assert session.has_telemetry
+        future = session.finalize_async("success", "done")
+        assert session.finalize_async("cancelled", "second request") is future
+        assert not future.done() and not path.exists()
+    finally:
+        release.set()
+    assert future.result(timeout=5) == {}
+    trace = json.loads(session.trace_path.read_text("utf-8"))
+    assert trace["status"] == "success" and trace["message"] == "done"
+    assert [row["stage"] for row in trace["events"]] == ["session_started", "mask_created", "session_finished"]
+    with Image.open(path) as image:
+        assert np.all(np.asarray(image) == 42)
+    session.finalize("cancelled", "third request")
+    assert len((tmp_path / "debug-index.jsonl").read_text("utf-8").splitlines()) == 1
+
+
+def test_final_future_reports_an_unwritable_directory_and_index(tmp_path):
+    root_file = tmp_path / "occupied"
+    root_file.touch()
+    session = DebugSession({}, root=root_file)
+    assert "." in session.finalize_async("failed", "no map").result(timeout=5)
+
+    (tmp_path / "debug-index.jsonl").mkdir()
+    session = DebugSession({}, root=tmp_path)
+    errors = session.finalize_async("success", "100 m").result(timeout=5)
+    trace = json.loads(session.trace_path.read_text("utf-8"))
+    assert set(errors) == {"debug-index.jsonl"} and trace["write_errors"] == errors

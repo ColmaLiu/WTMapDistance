@@ -8,13 +8,13 @@ from math import hypot, sqrt
 
 import numpy as np
 
-from .detection import detect_marker_candidates, select_new_marker
+from .detection import MARKER_MATCH_RADIUS_PX, detect_marker_candidates, select_new_marker
 from .game_map import ground_vehicle_candidate
 from .map_registration import MapRegistrar
 from .models import MarkerCandidate
 
 LIVE_POST_DELAYS_MS = (120, 220, 350, 550)
-LIVE_FINISH_DELAY_MS = LIVE_POST_DELAYS_MS[-1] + 80
+LIVE_POST_DEADLINE_MS = LIVE_POST_DELAYS_MS[-1] + 80
 
 
 @dataclass
@@ -27,6 +27,20 @@ class FrameDetection:
 def best_marker_frame(observations: Iterable[FrameDetection]) -> FrameDetection | None:
     return max((item for item in observations if item.selected is not None),
                key=lambda item: item.selected.score, default=None)
+
+
+def confirmed_marker_pair(before: list[MarkerCandidate], observations: Iterable[FrameDetection],
+                          previous: FrameDetection, current: FrameDetection) -> bool:
+    """Two consecutive detections agree and no eligible candidate seen so far competes."""
+    marker = current.selected
+    if previous.selected is None or marker is None:
+        return False
+    for frame in observations:
+        for candidate in frame.candidates:
+            if (hypot(marker.x - candidate.x, marker.y - candidate.y) > MARKER_MATCH_RADIUS_PX
+                    and select_new_marker(before, [candidate]) is not None):
+                return False
+    return True
 
 
 def select_marker_frame(
